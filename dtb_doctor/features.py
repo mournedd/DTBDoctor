@@ -43,6 +43,30 @@ def extract_gpio_info(node: FDTNode) -> dict[str, Any]:
     return info
 
 
+def panel_nodes(fdt: FDT) -> list[FDTNode]:
+    """Select actual panel endpoints instead of DSI host controllers."""
+    return [node for _, node in fdt.root.walk()
+            if node.name.split("@")[0] in ("panel", "lcd-panel")
+            or any("panel" in c.lower() for c in (node.get_strings("compatible") or []))
+            or any(p in node.properties for p in ("panel-init-sequence", "init-sequence", "dsi,initial-command"))]
+
+
+def panel_timings(panel: FDTNode) -> list[FDTNode]:
+    """Support panel-timing and nested display-timings modes."""
+    result = []
+    for child in panel.children.values():
+        name = child.name.split("@")[0]
+        if name == "display-timings":
+            modes = list(child.children.values())
+            native = child.get_u32("native-mode")
+            if native is not None:
+                modes.sort(key=lambda m: m.get_u32("phandle") != native and m.get_u32("linux,phandle") != native)
+            result.extend(modes)
+        elif name == "panel-timing":
+            result.append(child)
+    return result
+
+
 def extract_features(fdt: FDT) -> dict[str, Any]:
     """Extract hardware features from a parsed DTB."""
     feats: dict[str, Any] = {
@@ -74,9 +98,9 @@ def extract_features(fdt: FDT) -> dict[str, Any]:
             break
 
     # Panels
-    panels = fdt.get_panels()
+    panels = panel_nodes(fdt)
     if panels:
-        p = panels[0]
+        p = next((n for n in panels if n.get_string("status") != "disabled" and extract_panel_init(n)), next((n for n in panels if n.get_string("status") != "disabled"), panels[0]))
         comps = p.get_strings("compatible")
         if comps:
             feats["panel_compatible"] = " ".join(comps)
@@ -84,13 +108,14 @@ def extract_features(fdt: FDT) -> dict[str, Any]:
         if pi:
             feats["panel_init"] = pi
         # Resolution from timing node
-        for timing in p.children.values():
-            if "timing" in timing.name:
-                hres = timing.get_u32("hactive")
-                vres = timing.get_u32("vactive")
-                if hres and vres:
-                    feats["resolution"] = f"{hres}x{vres}"
-                break
+        for timing in panel_timings(p):
+            hres = timing.get_u32_list("hactive")
+            vres = timing.get_u32_list("vactive")
+            if hres and vres and len(hres) in (1, 3) and len(vres) in (1, 3):
+                h, v = hres[len(hres)//2], vres[len(vres)//2]
+                if h and v:
+                    feats["resolution"] = f"{h}x{v}"
+                    break
 
     # PMIC
     for _path, node in fdt.root.walk():

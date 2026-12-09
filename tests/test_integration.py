@@ -152,3 +152,34 @@ class TestDatabase:
     def test_search_by_soc_present(self, vault_db):
         rows = vault_db.search_by_soc("rk3326")
         assert len(rows) > 0
+
+
+def test_panel4_known_good_diagnostics():
+    path = VAULT / "R36S-Panel-4/dArkOSen/rk3326-r36s-linux.dtb"
+    if not path.exists():
+        pytest.skip("Panel 4 reference not synced")
+    tree = FDT.from_file(path)
+    findings = DiagnosticEngine(tree).run_all()
+    assert not any(f.severity == "warning" and f.category in ("audio", "display", "usb", "controls", "storage")
+                   for f in findings), findings
+    assert all(f.reference_value == "<missing>" for f in findings)
+    assert extract_features(tree)["resolution"]
+    assert extract_features(tree)["soc"] == "rk3326"
+
+
+def test_reference_values_not_reversed(tmp_path):
+    from dtb_doctor.dtb import DTC
+    source = tmp_path / "source.dts"
+    source.write_text('/dts-v1/;\n/ { test-value = <1>; };\n')
+    original = FDT.parse(DTC.compile(source))
+    source.write_text('/dts-v1/;\n/ { test-value = <2>; };\n')
+    current = FDT.parse(DTC.compile(source))
+    findings = DiagnosticEngine(current, original).run_all()
+    reverse = DiagnosticEngine(original, current).run_all()
+    diff = next(f for f in findings if f.affected_property == "test-value")
+    rev = next(f for f in reverse if f.affected_property == "test-value")
+    assert diff.current_value != diff.reference_value
+    assert diff.current_value == rev.reference_value
+    assert diff.reference_value == rev.current_value
+    assert diff.finding_type == "reference_mismatch"
+    assert diff.severity == "info"

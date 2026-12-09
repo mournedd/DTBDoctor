@@ -8,7 +8,7 @@ from typing import Any, Optional
 from .compare import compare_fdt
 from .db import Database
 from .dtb import FDT, FDTNode
-from .features import extract_features
+from .features import panel_nodes, panel_timings
 from .vault import DEFAULT_VAULT_PATH, find_file_in_vault
 
 
@@ -53,7 +53,7 @@ class DiagnosticEngine:
         nodes = self.reference.root.find(path)
         return nodes[0] if nodes else None
 
-    def _add(self, category: str, node_path: str, prop: str, current: Any, ref: Any, explanation: str, suggestion: str, severity: str = "warning", confidence: str = "medium", risk: str = "low"):
+    def _add(self, category: str, node_path: str, prop: str, current: Any, ref: Any, explanation: str, suggestion: str, severity: str = "warning", confidence: str = "medium", risk: str = "medium", *, reference_mismatch: bool = False, finding_type: str = "suspected_runtime"):
         self.findings.append(DiagnosticFinding(
             severity=severity,
             confidence=confidence,
@@ -61,170 +61,128 @@ class DiagnosticEngine:
             affected_node=node_path,
             affected_property=prop,
             current_value=_fmt(current),
-            reference_value=_fmt(ref),
-            source="reference_comparison" if self.reference else "heuristic",
+            reference_value=_fmt(ref) if reference_mismatch else "<missing>",
+            source="reference_comparison" if reference_mismatch else "heuristic",
             explanation=explanation,
             suggestion=suggestion,
             fix_risk=risk,
-            finding_type="reference_mismatch" if self.reference else "suspected_runtime",
+            finding_type="reference_mismatch" if reference_mismatch else finding_type,
         ))
 
+    def _disabled(self, category: str, node: FDTNode):
+        self._add(category, node.path(), "status", "disabled", None,
+                  "Node is disabled in this DTB. This may be intentional for this board.",
+                  "Check board wiring and the relevant runtime symptom before changing status.",
+                  severity="info", confidence="high", risk="medium",
+                  finding_type="configuration_observation")
+
     def diagnose_audio(self):
-        sound = self._node("sound")
-        if sound is None:
-            # Search for any node with audio/sound/codec compatible
-            for _path, node in self.fdt.root.walk():
-                comps = node.get_strings("compatible")
-                if comps:
-                    for c in comps:
-                        if "audio" in c.lower() or "sound" in c.lower() or "simple-audio-card" in c.lower():
-                            sound = node
-                            break
-                if sound:
-                    break
-        if sound is None:
-            # Also check for rk817-sound or rk809-sound style nodes
-            for _path, node in self.fdt.root.walk():
-                if "sound" in node.name.lower():
-                    sound = node
-                    break
-        if sound is None:
-            self._add("audio", "/", "sound node", "missing", "present",
-                      "No sound node found. Audio will not work.",
-                      "Add a sound node with compatible = 'simple-audio-card' or platform-specific codec binding.",
-                      severity="critical", confidence="high", risk="medium")
-            return
-        compat = sound.get_strings("compatible")
-        if compat and "simple-audio-card" in compat:
-            links = [n for n in sound.children.values() if "dai-link" in n.name]
+        cards = [node for _, node in self.fdt.root.walk()
+                 if "simple-audio-card" in (node.get_strings("compatible") or [])]
+        for card in cards:
+            if card.get_string("status") == "disabled":
+                self._disabled("audio", card)
+                continue
+            links = [n for n in card.children.values()
+                     if n.name.split("@")[0] == "simple-audio-card,dai-link"]
             if not links:
-                self._add("audio", sound.path(), "dai-link children", "missing", "present",
-                          "simple-audio-card requires dai-link subnodes.",
-                          "Add dai-link subnodes defining CPU and CODEC DAI endpoints.",
-                          severity="warning", confidence="high")
-        hp = self._node("headphone")
-        if hp is None:
-            hp = self._node("rk-headphone")
-        if hp:
-            hp_invert = hp.get_u32("hp-det-invert")
-            if hp_invert == 1:
-                self._add("audio", hp.path(), "hp-det-invert", "1", "0",
-                          "Headphone detection is inverted. May cause false detection.",
-                          "Verify physical jack wiring. If headphones are detected when unplugged, set hp-det-invert = <0>.",
-                          severity="warning", confidence="medium")
-        for _path, node in self.fdt.root.walk():
-            if node.name == "sound" or node.name.startswith("audio"):
-                status = node.get_string("status")
-                if status == "disabled":
-                    self._add("audio", node.path(), "status", "disabled", "okay",
-                              "Audio node is disabled.",
-                              "Remove status = 'disabled' or set to 'okay'.",
-                              severity="critical", confidence="high", risk="low")
-        codecs = self.fdt.get_audio_nodes()
-        for codec in codecs:
-            if codec.get_prop("clocks") is None and codec.get_prop("clock-names") is None and not codec.children:
-                self._add("audio", codec.path(), "clocks", "missing", "present",
-                          f"Codec {codec.name} may need clocks for operation.",
-                          "Review binding documentation and add required clocks.",
-                          severity="warning", confidence="low")
+                links = [card]
+            for link in links:
+                names = {n.name.split("@")[0] for n in link.children.values()}
+                if not (names & {"cpu", "simple-audio-card,cpu"}) or not (names & {"codec", "simple-audio-card,codec"}):
+                    self._add("audio", link.path(), "DAI endpoints", "incomplete", None,
+                              "Simple audio card has no complete CPU/codec endpoint pair.",
+                              "Check the audio card binding and sound-dai references; do not invent endpoints.",
+                              confidence="medium", risk="high")
+        for _, node in self.fdt.root.walk():
+            if node.get_u32("hp-det-invert") == 1:
+                self._add("audio", node.path(), "hp-det-invert", 1, None,
+                          "Headphone detection inversion is configured; this may match the wiring.",
+                          "Check jack state with headphones plugged and unplugged.",
+                          severity="info", confidence="high", finding_type="configuration_observation")
 
     def diagnose_display(self):
-        panels = self.fdt.get_panels()
-        if not panels:
-            self._add("display", "/", "panel nodes", "missing", "present",
-                      "No display panel node found. Screen will be black.",
-                      "Add a panel node under dsi or display controller with correct compatible and timing properties.",
-                      severity="critical", confidence="high")
-            return
-        for panel in panels:
-            # Skip DSI controllers that contain actual panel children
-            if "dsi" in panel.name.lower() and any("panel" in c.name.lower() for c in panel.children.values()):
+        for panel in panel_nodes(self.fdt):
+            if panel.get_string("status") == "disabled":
+                self._disabled("display", panel)
                 continue
-            status = panel.get_string("status")
-            if status == "disabled":
-                self._add("display", panel.path(), "status", "disabled", "okay",
-                          "Panel node is disabled.",
-                          "Enable panel by setting status = 'okay' or removing the property.",
-                          severity="critical", confidence="high", risk="low")
-            timing_found = False
-            for child in panel.children.values():
-                if "timing" in child.name:
-                    timing_found = True
-                    hactive = child.get_u32("hactive")
-                    vactive = child.get_u32("vactive")
-                    if not hactive or not vactive:
-                        self._add("display", child.path(), "hactive/vactive", "missing", "present",
-                                  "Display timing missing active resolution.",
-                                  "Add hactive and vactive to timing subnode.",
-                                  severity="warning", confidence="high")
-            if not timing_found:
-                self._add("display", panel.path(), "display-timings", "missing", "present",
-                          "No display-timings child node found.",
-                          "Add display-timings subnode with at least one timing entry.",
-                          severity="warning", confidence="high")
-            dsi_lanes = panel.get_u32("dsi,lanes")
-            if dsi_lanes is None:
-                dsi_lanes = panel.get_u32("lanes")
-            if dsi_lanes is not None and dsi_lanes not in (1, 2, 3, 4):
-                self._add("display", panel.path(), "dsi,lanes", dsi_lanes, "1-4",
-                          f"Unusual DSI lane count: {dsi_lanes}.",
-                          "Verify panel datasheet for correct lane configuration.",
-                          severity="warning", confidence="medium")
+            for timing in panel_timings(panel):
+                if not all(timing.get_u32_list(p) and all(timing.get_u32_list(p))
+                           and len(timing.get_u32_list(p)) in (1, 3)
+                           for p in ("hactive", "vactive")):
+                    self._add("display", timing.path(), "hactive/vactive", "missing or malformed", None,
+                              "Explicit panel timing has missing or invalid active dimensions.",
+                              "Check the panel binding and known-good timings.",
+                              confidence="high", risk="high")
+            lanes = panel.get_u32("dsi,lanes")
+            if lanes is None:
+                lanes = panel.get_u32("lanes")
+            if lanes is not None and lanes not in (1, 2, 3, 4):
+                self._add("display", panel.path(), "dsi,lanes", lanes, None,
+                          "DSI lane count is outside the usual 1–4 range.",
+                          "Verify panel datasheet and controller binding.",
+                          confidence="medium", risk="high")
 
     def diagnose_usb(self):
-        usb_nodes = self.fdt.get_usb_nodes()
-        if not usb_nodes:
-            self._add("usb", "/", "usb controllers", "missing", "present",
-                      "No USB controller nodes found.",
-                      "Add DWC3 or EHCI/OHCI nodes with correct compatible and PHY settings.",
-                      severity="warning", confidence="medium")
-            return
-        for node in usb_nodes:
-            status = node.get_string("status")
-            if status == "disabled":
-                self._add("usb", node.path(), "status", "disabled", "okay",
-                          f"USB controller {node.name} is disabled.",
-                          "Enable controller if USB is needed.",
-                          severity="warning", confidence="high", risk="low")
-            dr_mode = node.get_string("dr-mode")
-            if dr_mode is not None and dr_mode not in ("host", "peripheral", "otg"):
-                self._add("usb", node.path(), "dr-mode", dr_mode, "host/peripheral/otg",
-                          f"Invalid dr-mode value: {dr_mode}.",
-                          "Set dr-mode to host, peripheral, or otg.",
-                          severity="warning", confidence="high")
-            phys = node.get_prop("phys")
-            if phys is None:
-                self._add("usb", node.path(), "phys", "missing", "present",
-                          "Missing phys property. USB PHY may not initialise.",
-                          "Add phys reference to USB PHY node.",
-                          severity="warning", confidence="medium")
+        # Restrict checks to known USB controller bindings, not PHYs/syscons.
+        for _, node in self.fdt.root.walk():
+            comps = node.get_strings("compatible") or []
+            controller = any(c in ("snps,dwc2", "snps,dwc3", "generic-ehci", "generic-ohci",
+                                   "usb-ehci", "usb-ohci", "rockchip,rk3326-usb",
+                                   "rockchip,rk3399-dwc3")
+                             or c.endswith(("-ehci", "-ohci", "-dwc2", "-dwc3")) for c in comps)
+            if not controller:
+                continue
+            if node.get_string("status") == "disabled":
+                self._disabled("usb", node)
+                continue
+            mode = node.get_string("dr-mode")
+            if mode is not None and mode not in ("host", "peripheral", "otg"):
+                self._add("usb", node.path(), "dr-mode", mode, None,
+                          "USB controller has an invalid dr-mode value.",
+                          "Verify the controller binding and intended USB role.",
+                          confidence="high", risk="medium", finding_type="structural_error")
+            if mode == "host" and any(c in ("snps,dwc2", "snps,dwc3") for c in comps):
+                self._add("usb", node.path(), "dr-mode", mode, None,
+                          "Dual-role controller is configured for host mode; gadget/RNDIS cannot use it in this role.",
+                          "Identify the physical gadget-capable port and check UDC enumeration before changing the DTB.",
+                          severity="info", confidence="high", risk="medium",
+                          finding_type="configuration_observation")
+            # phys is binding-dependent. Only check explicit references, not absence.
+            # Unknown argument layouts must not be guessed.
+            cells = node.get_u32_list("phys")
+            if cells:
+                i = 0
+                while i < len(cells):
+                    provider = self._phandles.get(cells[i])
+                    if provider is None:
+                        self._add("usb", node.path(), "phys", cells, None,
+                                  "Explicit PHY reference does not resolve to a node.",
+                                  "Check the PHY provider and binding against the original DTB.",
+                                  confidence="high", risk="high", finding_type="structural_error")
+                        break
+                    count = provider.get_u32("#phy-cells")
+                    if count is None or count > len(cells) - i - 1:
+                        self._add("usb", node.path(), "phys", cells, None,
+                                  "PHY reference has a missing or inconsistent provider argument count.",
+                                  "Verify the provider #phy-cells and consumer specifier.",
+                                  confidence="high", risk="high", finding_type="structural_error")
+                        break
+                    i += 1 + count
 
     def diagnose_controls(self):
-        gpio_keys = self.fdt.root.find("gpio-keys")
-        if not gpio_keys:
-            self._add("controls", "/", "gpio-keys", "missing", "present",
-                      "No gpio-keys node found. Buttons may not work.",
-                      "Add gpio-keys node with subnodes for each physical button.",
-                      severity="warning", confidence="medium")
-        else:
-            for key_node in gpio_keys[0].children.values():
-                label = key_node.get_string("label")
-                gpios = key_node.get_u32_list("gpios")
-                if gpios is None:
-                    self._add("controls", key_node.path(), "gpios", "missing", "present",
-                              f"Button {label or key_node.name} missing gpios property.",
-                              "Add gpios property with phandle, pin, and flags.",
-                              severity="warning", confidence="high")
-        joypad = self.fdt.root.find_by_compatible("odroidgo3-joypad")
-        if not joypad:
-            joypad = self.fdt.root.find_by_compatible("odroidgo2-joypad")
-        if not joypad:
-            adc = self.fdt.root.find_by_compatible("adc-joystick")
-            if not adc:
-                self._add("controls", "/", "joypad", "missing", "present",
-                          "No joypad or ADC joystick node found.",
-                          "Add joypad compatible node for handheld controls.",
-                          severity="warning", confidence="low")
+        for _, keys in self.fdt.root.walk():
+            if "gpio-keys" not in (keys.get_strings("compatible") or []):
+                continue
+            if keys.get_string("status") == "disabled":
+                self._disabled("controls", keys)
+                continue
+            for key in keys.children.values():
+                if key.get_prop("gpios") is None and key.get_prop("interrupts") is None and key.get_prop("interrupts-extended") is None:
+                    self._add("controls", key.path(), "gpios/interrupts", "missing", None,
+                              "Explicit GPIO key has neither GPIO nor interrupt configuration.",
+                              "Check the key binding and physical wiring.",
+                              confidence="medium", risk="medium")
 
     def diagnose_power(self):
         regulators = self.fdt.get_regulator_nodes()
@@ -259,10 +217,8 @@ class DiagnosticEngine:
             if "mmc" in node.name or "sdhci" in node.name:
                 status = node.get_string("status")
                 if status == "disabled":
-                    self._add("storage", node.path(), "status", "disabled", "okay",
-                              f"Storage controller {node.name} is disabled.",
-                              "Enable if SD/eMMC is required.",
-                              severity="warning", confidence="medium", risk="low")
+                    self._disabled("storage", node)
+                    continue
                 bus_width = node.get_u32("bus-width")
                 if bus_width is not None and bus_width not in (1, 4, 8):
                     self._add("storage", node.path(), "bus-width", bus_width, "1/4/8",
@@ -275,18 +231,14 @@ class DiagnosticEngine:
             return
         diffs = compare_fdt(self.reference, self.fdt)
         for pdiff in diffs.changed_properties:
-            if pdiff.diff_type == "changed":
-                sev = "info"
-                conf = "medium"
-                if pdiff.prop_name in ("status", "gpios", "reg", "phandle", "clocks"):
-                    sev = "warning"
-                cat = _cat_from_path(pdiff.node_path)
-                self._add(cat, pdiff.node_path, pdiff.prop_name, pdiff.old_val, pdiff.new_val,
-                          f"Property differs from reference: {pdiff.prop_name}",
-                          "Review if this change is intentional for the target hardware variant.",
-                          severity=sev, confidence=conf)
+            cat = _cat_from_path(pdiff.node_path)
+            self._add(cat, pdiff.node_path, pdiff.prop_name, pdiff.new_val, pdiff.old_val,
+                      f"Property {pdiff.diff_type} relative to supplied reference: {pdiff.prop_name}",
+                      "Check whether this is intentional for the board and OS. A difference alone is not a fault.",
+                      severity="info", confidence="high", risk="medium", reference_mismatch=True)
 
     def run_all(self) -> list[DiagnosticFinding]:
+        self.findings.clear()
         self.diagnose_audio()
         self.diagnose_display()
         self.diagnose_usb()
