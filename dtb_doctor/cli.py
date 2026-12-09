@@ -122,7 +122,7 @@ def _diagnose(args):
 
 def _report(args):
     from .report import analyse_boot_report
-    result = analyse_boot_report(Path(args.archive))
+    result = analyse_boot_report(Path(args.archive), symptom=args.symptom)
     if result.get("status") == "error":
         if args.json:
             print(json.dumps(result, indent=2))
@@ -141,6 +141,8 @@ def _report(args):
             if f.get("occurrences", 1) > 1:
                 print(f"  Repeated {f['occurrences']} times")
             print(f"  {f['line']}")
+            if f.get("explanation"):
+                print(f"  {f['explanation']}")
         if result.get("omitted_findings"):
             print(f"\nAdditional unique findings omitted by output limit: {result['omitted_findings']}")
         if not result.get("findings"):
@@ -259,6 +261,7 @@ def main(argv: list[str] | None = None):
 
     p_report = add_json(sub.add_parser("report", help="Analyse boot report archive"))
     p_report.add_argument("archive")
+    p_report.add_argument("--symptom", choices=["audio", "display", "usb", "controls", "power", "storage", "wireless"], help="Include targeted diagnostic commands even if the logs contain no matching fault")
     p_report.set_defaults(func=_report)
 
     p_patch = add_json(sub.add_parser("patch", help="Generate patch from recipe"))

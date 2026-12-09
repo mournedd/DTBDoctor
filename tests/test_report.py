@@ -218,3 +218,36 @@ def test_probe_defer_is_not_a_confirmed_failure():
     result = analyse_dmesg("<3>[1.0] dwc2: probe failed with error -517")
     assert result[0]["severity"] == "info"
     assert result[0]["finding_type"] == "configuration_observation"
+
+
+def test_report_classifies_policy_and_userspace_separately(tmp_path):
+    from dtb_doctor.report import analyse_boot_report
+    path = tmp_path / "report.zip"
+    lines = [
+        "[ 16.737540] fsck.f2fs: Info: No error was reported",
+        "[ 24.083955] init: Command 'write /sys/fs/f2fs/data/cp_interval 200' action=boot took 0ms and failed: property 'dev.mnt.blk.data' doesn't exist",
+        "[ 24.806719] init: Command 'stop vendor.audio-hal-4-0-msd' action=boot took 0ms and failed: service vendor.audio-hal-4-0-msd not found",
+        "[ 25.706914] init: Command 'start vendor.audio-hal-4-0-msd' action=boot took 0ms and failed: service vendor.audio-hal-4-0-msd not found",
+        '[ 42.349336] audit: avc: denied { open } for pid=238 path="/sys/class/usb/wakeup" scontext=u:r:system_suspend:s0 tcontext=u:object_r:sysfs:s0 tclass=dir permissive=1',
+        '[ 56.349336] audit: avc: denied { open } for pid=240 path="/sys/class/usb/wakeup" scontext=u:r:system_suspend:s0 tcontext=u:object_r:sysfs:s0 tclass=dir permissive=1',
+        '[ 57.349336] audit: avc: denied { open } for pid=240 path="/sys/class/usb/wakeup" scontext=u:r:system_suspend:s0 tcontext=u:object_r:sysfs:s0 tclass=dir permissive=0',
+    ]
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("kernel.txt", "\n".join(lines))
+    result = analyse_boot_report(path, symptom="usb")
+    findings = result["findings"]
+    assert len(findings) == 4
+    assert not any("No error was reported" in f["line"] for f in findings)
+    assert not any(f["category"] in ("usb", "audio", "storage") for f in findings)
+    audit = next(f for f in findings if f["finding_type"] == "policy_audit")
+    assert audit["severity"] == "info"
+    assert audit["occurrences"] == 2
+    assert any(f["finding_type"] == "policy_denial" and f["severity"] == "warning" for f in findings)
+    assert any(f["category"] == "android_init" and f["occurrences"] == 2 for f in findings)
+    assert "ls -l /sys/class/udc" in result["diagnostic_commands"]
+
+
+def test_report_recognises_kernel_oops():
+    from dtb_doctor.report import analyse_dmesg
+    result = analyse_dmesg("[ 12.0] BUG: unable to handle kernel paging request")
+    assert result[0]["severity"] == "critical"

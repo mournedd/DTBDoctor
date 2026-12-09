@@ -184,7 +184,11 @@ CATEGORY_PATTERNS = [
     ("thermal", re.compile(r"\b(?:thermal|overheat|throttl\w*)\b", re.I)),
 ]
 FAILURE = re.compile(r"\b(?:fail(?:ed|ure|ing|s)?|errors?|timed?[\s-]*out|timeout|unable|cannot|can't|invalid|denied|not found|not responding|not supported|missing|mismatch|disconnect(?:ed|ion)|overcurrent|over-current|undervoltage|overheat\w*)\b", re.I)
-CRITICAL = re.compile(r"\b(?:kernel panic|Oops:|BUG:|fatal exception|watchdog bite|thermal shutdown)\b", re.I)
+CRITICAL = re.compile(r"\b(?:Oops:|BUG:|(?:kernel panic|fatal exception|watchdog bite|thermal shutdown)\b)", re.I)
+CLEAN_RESULT = re.compile(r"\b(?:no errors? (?:was |were )?(?:reported|found|detected)|(?:0|zero) errors?)\b", re.I)
+AVC = re.compile(r"\bavc:\s+denied\b", re.I)
+INIT_SERVICE = re.compile(r"^init: Command '(?:start|stop|restart) [^']+'.*failed: service ([\w.-]+) not found", re.I)
+INIT_PROPERTY = re.compile(r"^init: Command .*failed: property '([^']+)' doesn't exist", re.I)
 DEFERRED = re.compile(r"probe deferr|deferred probe|(?:error|err|failed|ret|returned|code|probe)[^;\n]{0,35}(?<!\d)-517\b|EPROBE_DEFER", re.I)
 LOGCAT_LINE = re.compile(r"^(?:(?:\d{4}-)?\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+\d+\s+\d+\s+|(?:\d+\s+\d+\s+)?)([VDIWEFAS])\s+([^:]+):\s*(.*)$")
 LOGCAT_BRIEF = re.compile(r"^([VDIWEFAS])/([^(:]+)(?:\(\s*\d+\))?\s*:\s*(.*)$")
@@ -215,8 +219,34 @@ def analyse_dmesg(text: str) -> list[dict[str, Any]]:
         message = re.sub(r"^(?:<[0-7]>)?\s*(?:\[\s*\d+(?:\.\d+)?\]\s*)?", "", line).strip()
         category = _category(message)
         level = KERNEL_LEVEL.match(line)
-        if CRITICAL.search(message):
+        if AVC.search(message):
+            # Permissive audit records describe what policy would deny under
+            # enforcement; they do not establish a blocked hardware operation.
+            permissive = bool(re.search(r"\bpermissive=1\b", message))
+            finding = _finding("dmesg", "selinux", line, "info" if permissive else "warning",
+                               number, message, "policy_audit" if permissive else "policy_denial")
+            finding["subsystem"] = category
+            finding["explanation"] = ("Permissive SELinux policy audit; access was not blocked by this denial."
+                                      if permissive else "SELinux policy denial; review the policy and affected process, not the DTB.")
+            fields = tuple(re.search(r"\b" + key + r"=(\"[^\"]*\"|\S+)", message).group(1)
+                           if re.search(r"\b" + key + r"=(\"[^\"]*\"|\S+)", message) else ""
+                           for key in ("scontext", "tcontext", "tclass", "path", "name", "ioctlcmd", "permissive"))
+            operation = re.search(r"\{([^}]+)\}", message)
+            finding["_group"] = repr((fields, operation.group(1).strip() if operation else ""))
+            findings.append(finding)
+        elif CRITICAL.search(message):
             findings.append(_finding("dmesg", category or "kernel", line, "critical", number, message, "logged_error"))
+        elif CLEAN_RESULT.search(message) and not (level and int(level.group(1)) <= 3):
+            continue
+        elif INIT_SERVICE.search(message) or INIT_PROPERTY.search(message):
+            service = INIT_SERVICE.search(message)
+            prop = INIT_PROPERTY.search(message)
+            finding = _finding("dmesg", "android_init", line, "warning", number, message, "userspace_configuration")
+            finding["subsystem"] = category
+            finding["explanation"] = ("An init service is not declared; check whether this is an unused fallback or an active service."
+                                      if service else "An init command depends on an unset Android property; check init ordering and configuration.")
+            finding["_group"] = ("service:" + service.group(1)) if service else ("property:" + prop.group(1))
+            findings.append(finding)
         elif DEFERRED.search(message):
             findings.append(_finding("dmesg", category or "kernel", line, "info", number, message, "configuration_observation"))
         elif (level and int(level.group(1)) <= 3) or (category and FAILURE.search(message)):
@@ -256,7 +286,7 @@ def analyse_logcat(text: str) -> list[dict[str, Any]]:
     return findings
 
 
-def analyse_boot_report(archive_path: Path) -> dict[str, Any]:
+def analyse_boot_report(archive_path: Path, symptom: str | None = None) -> dict[str, Any]:
     try:
         files = extract_archive_safe(archive_path)
     except (UnsafeArchiveError, OSError, zipfile.BadZipFile, tarfile.TarError, RuntimeError) as exc:
@@ -282,7 +312,7 @@ def analyse_boot_report(archive_path: Path) -> dict[str, Any]:
     # separate. Sort errors first, then cap noisy categories.
     unique: dict[tuple, dict[str, Any]] = {}
     for f in candidates:
-        key = (f["category"], f["severity"], f["message"], f["previous_boot"])
+        key = (f["category"], f["severity"], f.pop("_group", f["message"]), f["previous_boot"])
         if key in unique:
             unique[key]["occurrences"] += 1
         else:
@@ -300,6 +330,12 @@ def analyse_boot_report(archive_path: Path) -> dict[str, Any]:
 
     commands = ["cat /proc/device-tree/model", "dmesg | grep -iE 'error|fail|warn|defer'"]
     categories = {f["category"] for f in findings}
+    if symptom:
+        categories.add(symptom)
+    if "selinux" in categories:
+        commands.append("getenforce")
+    if "android_init" in categories:
+        commands.append("getprop | grep -E 'init.svc|dev.mnt.blk'")
     if "usb" in categories:
         commands.extend([
             "ls -l /sys/class/udc",
@@ -320,6 +356,7 @@ def analyse_boot_report(archive_path: Path) -> dict[str, Any]:
         "files_found": list(files.keys()),
         "files_analysed": analysed,
         "findings": findings,
+        "symptom": symptom,
         "omitted_findings": len(unique) - len(findings),
         "diagnostic_commands": commands,
         "limitations": ["Log findings are observations, not proof of a DTB root cause.",
