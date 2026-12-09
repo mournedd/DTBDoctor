@@ -286,7 +286,7 @@ def analyse_logcat(text: str) -> list[dict[str, Any]]:
     return findings
 
 
-def analyse_boot_report(archive_path: Path, symptom: str | None = None) -> dict[str, Any]:
+def analyse_boot_report(archive_path: Path, symptom: str | None = None, all_findings: bool = False) -> dict[str, Any]:
     try:
         files = extract_archive_safe(archive_path)
     except (UnsafeArchiveError, OSError, zipfile.BadZipFile, tarfile.TarError, RuntimeError) as exc:
@@ -320,10 +320,22 @@ def analyse_boot_report(archive_path: Path, symptom: str | None = None) -> dict[
             unique[key] = f
     order = {"critical": 0, "error": 1, "warning": 2, "info": 3}
     counts: dict[str, int] = {}
+    summary: dict[str, dict[str, int]] = {}
+    for finding in unique.values():
+        group = summary.setdefault(finding["category"], {"unique": 0, "occurrences": 0, "warnings": 0, "errors": 0, "policy_audits": 0})
+        group["unique"] += 1
+        group["occurrences"] += finding["occurrences"]
+        group["warnings"] += int(finding["severity"] == "warning")
+        group["errors"] += int(finding["severity"] in ("error", "critical"))
+        group["policy_audits"] += finding["occurrences"] if finding["finding_type"] == "policy_audit" else 0
+    symptom_findings = [f for f in unique.values()
+                        if symptom and (f["category"] == symptom or f.get("subsystem") == symptom)]
+    symptom_faults = sum(f["category"] == symptom and f["severity"] in ("critical", "error", "warning")
+                         for f in symptom_findings)
     findings = []
     for f in sorted(unique.values(), key=lambda x: (order[x["severity"]], x["previous_boot"])):
         category = f["category"]
-        if counts.get(category, 0) >= MAX_FINDINGS_PER_CATEGORY:
+        if not all_findings and counts.get(category, 0) >= MAX_FINDINGS_PER_CATEGORY:
             continue
         counts[category] = counts.get(category, 0) + 1
         findings.append(f)
@@ -351,12 +363,21 @@ def analyse_boot_report(archive_path: Path, symptom: str | None = None) -> dict[
         commands.append("dmesg | grep -iE 'drm|dsi|panel|vop|backlight'")
     if "storage" in categories:
         commands.append("dmesg | grep -iE 'mmc|sdhci|ext4|f2fs'")
+    if "wireless" in categories:
+        commands.extend(["ip link show", "dumpsys wifi"])
+    if "power" in categories:
+        commands.append("ls -l /sys/class/power_supply")
+    if "controls" in categories:
+        commands.append("cat /proc/bus/input/devices")
+    commands = list(dict.fromkeys(commands))
     return {
         "status": "ok",
         "files_found": list(files.keys()),
         "files_analysed": analysed,
         "findings": findings,
         "symptom": symptom,
+        "symptom_faults": symptom_faults if symptom else None,
+        "summary": summary,
         "omitted_findings": len(unique) - len(findings),
         "diagnostic_commands": commands,
         "limitations": ["Log findings are observations, not proof of a DTB root cause.",

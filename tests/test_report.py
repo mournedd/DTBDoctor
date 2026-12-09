@@ -251,3 +251,36 @@ def test_report_recognises_kernel_oops():
     from dtb_doctor.report import analyse_dmesg
     result = analyse_dmesg("[ 12.0] BUG: unable to handle kernel paging request")
     assert result[0]["severity"] == "critical"
+
+
+def test_report_audit_summary_counts_uncapped_records(tmp_path):
+    from dtb_doctor.report import analyse_boot_report
+    path = tmp_path / "audit.zip"
+    logs = [
+        f'[ 1.0] audit: avc: denied {{ open }} path="/sys/class/usb/file{i}" scontext=u:r:init:s0 tcontext=u:object_r:sysfs:s0 tclass=file permissive=1'
+        for i in range(25)
+    ]
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("kernel.txt", "\n".join(logs + logs))
+    result = analyse_boot_report(path, symptom="usb")
+    assert result["summary"]["selinux"]["policy_audits"] == 50
+    assert result["summary"]["selinux"]["unique"] == 25
+    assert result["symptom_faults"] == 0
+    assert result["omitted_findings"] == 10
+    expanded = analyse_boot_report(path, symptom="usb", all_findings=True)
+    assert len(expanded["findings"]) == 25
+    assert expanded["omitted_findings"] == 0
+
+
+def test_report_cli_hides_permissive_audits_by_default(tmp_path, capsys):
+    from dtb_doctor.cli import main
+    path = tmp_path / "audit.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("kernel.txt", '[ 1.0] audit: avc: denied { open } path="/sys/class/usb/test" permissive=1')
+    main(["report", str(path), "--symptom", "usb"])
+    output = capsys.readouterr().out
+    assert "1 permissive audit records summarised" in output
+    assert "USB: 0 direct warning/error findings" in output
+    assert 'path="/sys/class/usb/test"' not in output
+    main(["report", str(path), "--verbose"])
+    assert 'path="/sys/class/usb/test"' in capsys.readouterr().out

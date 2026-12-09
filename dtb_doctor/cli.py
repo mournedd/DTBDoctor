@@ -122,7 +122,7 @@ def _diagnose(args):
 
 def _report(args):
     from .report import analyse_boot_report
-    result = analyse_boot_report(Path(args.archive), symptom=args.symptom)
+    result = analyse_boot_report(Path(args.archive), symptom=args.symptom, all_findings=args.verbose)
     if result.get("status") == "error":
         if args.json:
             print(json.dumps(result, indent=2))
@@ -136,6 +136,8 @@ def _report(args):
         print(f"Files found: {result.get('files_found', [])}")
         print(f"Logs analysed: {result.get('files_analysed', [])}")
         for f in result.get("findings", []):
+            if not args.verbose and f.get("finding_type") == "policy_audit":
+                continue
             context = " (previous log)" if f.get("previous_boot") else ""
             print(f"\n[{f['severity'].upper()}] {f.get('file', f['source'])}:{f.get('line_number', '?')} | {f['category']}{context}")
             if f.get("occurrences", 1) > 1:
@@ -143,8 +145,16 @@ def _report(args):
             print(f"  {f['line']}")
             if f.get("explanation"):
                 print(f"  {f['explanation']}")
+        audit_count = result.get("summary", {}).get("selinux", {}).get("policy_audits", 0)
+        if audit_count and not args.verbose:
+            print(f"\nSELinux: {audit_count} permissive audit records summarised; these do not prove blocked access. Use --verbose for details.")
         if result.get("omitted_findings"):
-            print(f"\nAdditional unique findings omitted by output limit: {result['omitted_findings']}")
+            print(f"\nAdditional unique findings omitted by output limit: {result['omitted_findings']} (use --verbose)")
+        if args.symptom:
+            count = result.get("symptom_faults", 0)
+            print(f"\n{args.symptom.upper()}: {count} direct warning/error findings in recognised logs.")
+            if not count:
+                print("  No direct logged fault identified. Runtime checks are still required.")
         if not result.get("findings"):
             print("\nNo matching log faults found; this does not prove that hardware works.")
         print("\nSuggested diagnostic commands (run on target device):")
@@ -261,6 +271,7 @@ def main(argv: list[str] | None = None):
 
     p_report = add_json(sub.add_parser("report", help="Analyse boot report archive"))
     p_report.add_argument("archive")
+    p_report.add_argument("--verbose", action="store_true", help="Show every unique finding, including permissive policy audits")
     p_report.add_argument("--symptom", choices=["audio", "display", "usb", "controls", "power", "storage", "wireless"], help="Include targeted diagnostic commands even if the logs contain no matching fault")
     p_report.set_defaults(func=_report)
 
