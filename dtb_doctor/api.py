@@ -1,20 +1,22 @@
 """FastAPI backend for DTB Doctor."""
 from __future__ import annotations
 
-import hashlib
-import json
+import asyncio
+import hmac
+import os
 import tempfile
 from pathlib import Path
-from typing import Any
+from dataclasses import asdict
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Request
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .compare import compare_dtb_files
+from .compare import compare_fdt
 from .db import Database
 from .diagnose import DiagnosticEngine
-from .dtb import DTC, FDT
+from .dtb import DTBError, FDT
 from .features import extract_features
 from .identify import identify_file
 from .patch import build_patch, create_hotfix_zip
@@ -26,7 +28,72 @@ MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 ALLOWED_EXTENSIONS = {".dtb", ".dtbo"}
 ALLOWED_EXTENSIONS_WITH_DTS = {".dtb", ".dts", ".dtbo"}  # For CLI with proper isolation
 
+MAX_REQUEST_SIZE = 2 * MAX_FILE_SIZE + 65536
+MAX_ACTIVE_UPLOADS = 2
+
+
+class UploadLimits:
+    """Limit request bodies before multipart parsing and bound concurrent work."""
+
+    def __init__(self, app):
+        self.app = app
+        self.active = 0
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "POST":
+            return await self.app(scope, receive, send)
+        headers = dict(scope.get("headers", []))
+        length = headers.get(b"content-length")
+        limit = MAX_REQUEST_SIZE if scope["path"] == "/api/compare" else MAX_FILE_SIZE + 65536
+        if scope["path"] == "/api/sync":
+            limit = 65536
+        if length is not None:
+            try:
+                declared = int(length)
+                if declared < 0:
+                    raise ValueError
+            except ValueError:
+                return await JSONResponse({"detail": "Invalid Content-Length"}, status_code=400)(scope, receive, send)
+            if declared > limit:
+                return await JSONResponse({"detail": "Request body too large"}, status_code=413)(scope, receive, send)
+        if self.active >= MAX_ACTIVE_UPLOADS:
+            return await JSONResponse({"detail": "Too many concurrent requests"}, status_code=429)(scope, receive, send)
+        self.active += 1
+        size = 0
+        exceeded = False
+
+        async def limited_receive():
+            nonlocal size, exceeded
+            message = await receive()
+            if message["type"] == "http.request":
+                size += len(message.get("body", b""))
+                if size > limit:
+                    exceeded = True
+                    # Raise an HTTPException before multipart parsing consumes more.
+                    raise HTTPException(status_code=413, detail="Request body too large")
+            return message
+
+        async def limited_send(message):
+            # Some multipart parsers translate receive exceptions into 400.
+            # Preserve the correct 413 response at the ASGI boundary.
+            if exceeded and message["type"] == "http.response.start":
+                message = {**message, "status": 413}
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, limited_send)
+        finally:
+            self.active -= 1
+
+
 app = FastAPI(title="DTB Doctor", version="0.1.0")
+app.add_middleware(UploadLimits)
+
+
+@app.exception_handler(DTBError)
+async def invalid_dtb(request: Request, exc: DTBError):
+    return JSONResponse({"detail": str(exc)}, status_code=400)
+
 
 try:
     app.mount("/static", StaticFiles(directory=str(Path(__file__).parent / "static")), name="static")
@@ -79,7 +146,7 @@ th{background:rgba(0,0,0,.05);}
 <div class="card" id="upload">
 <h2>Device Identification</h2>
 <form id="upform" enctype="multipart/form-data">
-<input type="file" name="file" accept=".dtb,.dts,.dtbo">
+<input type="file" name="file" accept=".dtb,.dtbo">
 <button type="submit">Identify</button>
 </form>
 <pre id="upres"></pre>
@@ -87,8 +154,8 @@ th{background:rgba(0,0,0,.05);}
 <div class="card" id="compare">
 <h2>DTB Comparison</h2>
 <form id="cform" enctype="multipart/form-data">
-<input type="file" name="file_a" accept=".dtb,.dts,.dtbo">
-<input type="file" name="file_b" accept=".dtb,.dts,.dtbo">
+<input type="file" name="file_a" accept=".dtb,.dtbo">
+<input type="file" name="file_b" accept=".dtb,.dtbo">
 <button type="submit">Compare</button>
 </form>
 <pre id="cres"></pre>
@@ -96,7 +163,7 @@ th{background:rgba(0,0,0,.05);}
 <div class="card" id="diagnose">
 <h2>Diagnostics</h2>
 <form id="dform" enctype="multipart/form-data">
-<input type="file" name="file" accept=".dtb,.dts,.dtbo">
+<input type="file" name="file" accept=".dtb,.dtbo">
 <select name="symptom"><option value="">All</option><option>audio</option><option>display</option><option>usb</option><option>controls</option><option>power</option><option>storage</option></select>
 <button type="submit">Diagnose</button>
 </form>
@@ -104,7 +171,7 @@ th{background:rgba(0,0,0,.05);}
 </div>
 <div class="card" id="vault">
 <h2>Reference Vault</h2>
-<button id="syncBtn">Sync Vault</button>
+<p>Synchronise the reference vault locally with <code>dtb-doctor sync</code>.</p>
 <pre id="vres"></pre>
 </div>
 </main>
@@ -113,173 +180,117 @@ async function postForm(url,form){const f=new FormData(form);const r=await fetch
 document.getElementById('upform').onsubmit=async(e)=>{e.preventDefault();document.getElementById('upres').textContent='Working...';const j=await postForm('/api/identify',e.target);document.getElementById('upres').textContent=JSON.stringify(j,null,2);};
 document.getElementById('cform').onsubmit=async(e)=>{e.preventDefault();document.getElementById('cres').textContent='Working...';const j=await postForm('/api/compare',e.target);document.getElementById('cres').textContent=JSON.stringify(j,null,2);};
 document.getElementById('dform').onsubmit=async(e)=>{e.preventDefault();document.getElementById('dres').textContent='Working...';const j=await postForm('/api/diagnose',e.target);document.getElementById('dres').textContent=JSON.stringify(j,null,2);};
-document.getElementById('syncBtn').onclick=async()=>{document.getElementById('vres').textContent='Syncing...';const r=await fetch('/api/sync',{method:'POST'});const j=await r.json();document.getElementById('vres').textContent=JSON.stringify(j,null,2);};
 </script>
 </body>
 </html>"""
 
 
-@app.post("/api/identify")
-async def api_identify(file: UploadFile = File(...)):
-    # Validate file extension (DTS disabled on public API)
+def _read_upload(file: UploadFile) -> tuple[bytes, str]:
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
-        if suffix == ".dts":
-            raise HTTPException(status_code=400, detail="DTS compilation disabled on public API. Use CLI for DTS files.")
-        raise HTTPException(status_code=400, detail=f"Invalid file type. Allowed: {', '.join(ALLOWED_EXTENSIONS)}")
-    
-    # Stream read with size limit - don't buffer entire file
-    content = b""
-    chunk_size = 1024 * 1024  # 1MB chunks
-    while True:
-        chunk = await file.read(chunk_size)
-        if not chunk:
-            break
-        content += chunk
-        if len(content) > MAX_FILE_SIZE:
-            raise HTTPException(status_code=413, detail=f"File too large. Maximum size: {MAX_FILE_SIZE // (1024*1024)} MB")
-    
+        raise HTTPException(status_code=400, detail="Invalid file type. Allowed: .dtb, .dtbo. DTS compilation is disabled.")
+    # Sync endpoint functions run in Starlette's worker pool. One bounded read
+    # avoids repeated byte copies and event-loop blocking.
+    content = file.file.read(MAX_FILE_SIZE + 1)
+    if len(content) > MAX_FILE_SIZE:
+        raise HTTPException(status_code=413, detail="File too large")
     if not content:
         raise HTTPException(status_code=400, detail="Empty file")
-    
-    db = _db()
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        tmp.write(content)
-        tmp_path = Path(tmp.name)
-    try:
-        results = identify_file(tmp_path, db=db)
-        return {"results": [{"path": r.path, "console": r.console, "os": r.os, "score": r.score,
-                             "exact": r.exact, "matching": r.matching, "notes": r.notes} for r in results]}
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    return content, suffix
+
+
+@app.post("/api/identify")
+def api_identify(file: UploadFile = File(...)):
+    content, suffix = _read_upload(file)
+    FDT.parse(content)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / ("input" + suffix)
+        path.write_bytes(content)
+        db = _db()
+        try:
+            results = identify_file(path, db=db)
+            return {"results": [asdict(r) for r in results]}
+        finally:
+            db.close()
 
 
 @app.post("/api/compare")
-async def api_compare(file_a: UploadFile = File(...), file_b: UploadFile = File(...)):
-    # Validate and stream read files with size limits
-    async def read_file_with_limit(file: UploadFile, file_num: int) -> tuple[bytes, str]:
-        suffix = Path(file.filename or "").suffix.lower()
-        if suffix not in ALLOWED_EXTENSIONS:
-            if suffix == ".dts":
-                raise HTTPException(status_code=400, detail=f"File {file_num}: DTS compilation disabled on public API")
-            raise HTTPException(status_code=400, detail=f"File {file_num}: Invalid file type. Allowed: {', '.join(ALLOWED_EXTENSIONS)}")
-        
-        content = b""
-        chunk_size = 1024 * 1024
-        while True:
-            chunk = await file.read(chunk_size)
-            if not chunk:
-                break
-            content += chunk
-            if len(content) > MAX_FILE_SIZE:
-                raise HTTPException(status_code=413, detail=f"File {file_num} too large. Maximum: {MAX_FILE_SIZE // (1024*1024)} MB")
-        
-        if not content:
-            raise HTTPException(status_code=400, detail=f"File {file_num}: Empty file")
-        
-        return content, suffix
-    
-    try:
-        content_a, suffix_a = await read_file_with_limit(file_a, 1)
-        content_b, suffix_b = await read_file_with_limit(file_b, 2)
-    except HTTPException:
-        raise
-    
-    with tempfile.NamedTemporaryFile(suffix=suffix_a, delete=False) as tmp_a:
-        tmp_a.write(content_a)
-        path_a = Path(tmp_a.name)
-    with tempfile.NamedTemporaryFile(suffix=suffix_b, delete=False) as tmp_b:
-        tmp_b.write(content_b)
-        path_b = Path(tmp_b.name)
-    try:
-        result = compare_dtb_files(str(path_a), str(path_b))
-        return {
-            "added_nodes": [{"path": n.node_path} for n in result.added_nodes],
-            "removed_nodes": [{"path": n.node_path} for n in result.removed_nodes],
-            "changed_properties": [{"path": p.node_path, "prop": p.prop_name, "old": p.old_val, "new": p.new_val} for p in result.changed_properties],
-            "subsystem_summary": result.subsystem_summary,
-            "memory_reservations": {
-                "file_a": [{"address": addr, "size": size} for addr, size in result.memory_reservations_a],
-                "file_b": [{"address": addr, "size": size} for addr, size in result.memory_reservations_b],
-                "changed": result.memory_reservation_changed,
-            },
-        }
-    finally:
-        path_a.unlink(missing_ok=True)
-        path_b.unlink(missing_ok=True)
+def api_compare(file_a: UploadFile = File(...), file_b: UploadFile = File(...)):
+    a, _ = _read_upload(file_a)
+    b, _ = _read_upload(file_b)
+    result = compare_fdt(FDT.parse(a), FDT.parse(b))
+    return {
+        "added_nodes": [{"path": n.node_path} for n in result.added_nodes],
+        "removed_nodes": [{"path": n.node_path} for n in result.removed_nodes],
+        "changed_properties": [{"path": p.node_path, "prop": p.prop_name,
+                                "old": p.old_val, "new": p.new_val} for p in result.changed_properties],
+        "subsystem_summary": result.subsystem_summary,
+        "memory_reservations": {
+            "file_a": [{"address": a, "size": s} for a, s in result.memory_reservations_a],
+            "file_b": [{"address": a, "size": s} for a, s in result.memory_reservations_b],
+            "changed": result.memory_reservation_changed,
+        },
+    }
 
 
 @app.post("/api/diagnose")
-async def api_diagnose(file: UploadFile = File(...), symptom: str = Form("")):
-    # Validate file extension
-    suffix = Path(file.filename or "").suffix.lower()
-    if suffix not in ALLOWED_EXTENSIONS:
-        raise HTTPException(status_code=400, detail=f"Invalid file type. Allowed: {', '.join(ALLOWED_EXTENSIONS)}")
-    
-    # Read with size limit
-    content = await file.read()
-    if len(content) > MAX_FILE_SIZE:
-        raise HTTPException(status_code=413, detail=f"File too large. Maximum size: {MAX_FILE_SIZE // (1024*1024)} MB")
-    
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        tmp.write(content)
-        path = Path(tmp.name)
+def api_diagnose(file: UploadFile = File(...), symptom: str = Form("")):
+    if symptom not in ("", "audio", "display", "usb", "controls", "power", "storage"):
+        raise HTTPException(status_code=400, detail="Invalid symptom")
+    content, _ = _read_upload(file)
+    findings = DiagnosticEngine(FDT.parse(content)).run_all()
+    if symptom:
+        findings = [f for f in findings if f.category == symptom]
+    return {"findings": [{
+        "severity": f.severity, "confidence": f.confidence, "category": f.category,
+        "node": f.affected_node, "property": f.affected_property,
+        "current": f.current_value, "reference": f.reference_value,
+        "explanation": f.explanation, "suggestion": f.suggestion,
+        "risk": f.fix_risk, "type": f.finding_type,
+    } for f in findings]}
+
+
+_sync_lock = asyncio.Lock()
+
+
+def _sync_vault():
+    db = _db()
     try:
-        fdt = FDT.from_file(path)
-        engine = DiagnosticEngine(fdt)
-        findings = engine.run_all()
-        if symptom:
-            findings = [f for f in findings if f.category == symptom]
-        return {"findings": [{
-            "severity": f.severity,
-            "confidence": f.confidence,
-            "category": f.category,
-            "node": f.affected_node,
-            "property": f.affected_property,
-            "current": f.current_value,
-            "reference": f.reference_value,
-            "explanation": f.explanation,
-            "suggestion": f.suggestion,
-            "risk": f.fix_risk,
-            "type": f.finding_type,
-        } for f in findings]}
+        vault_sync(db=db)
+        return {"status": "ok"}
     finally:
-        path.unlink(missing_ok=True)
+        db.close()
 
 
 @app.post("/api/sync")
 async def api_sync(admin_key: str = Form(default="")):
-    """Synchronize the reference vault.
-    
-    SECURITY: This endpoint is disabled by default. Set DTB_DOCTOR_ADMIN_KEY
-    environment variable to enable with authentication.
-    """
-    import os
-    
-    admin_key_env = os.environ.get("DTB_DOCTOR_ADMIN_KEY", "")
-    if not admin_key_env:
-        raise HTTPException(
-            status_code=503,
-            detail="Vault sync is disabled. Set DTB_DOCTOR_ADMIN_KEY to enable."
-        )
-    
-    if admin_key != admin_key_env:
+    key = os.environ.get("DTB_DOCTOR_ADMIN_KEY", "")
+    if not key:
+        raise HTTPException(status_code=503, detail="Vault sync is disabled. Use the CLI.")
+    if not hmac.compare_digest(admin_key.encode("utf-8"), key.encode("utf-8")):
         raise HTTPException(status_code=403, detail="Invalid admin key")
-    
-    try:
-        vault_path = vault_sync(db=_db())
-        return {"status": "ok", "vault_path": str(vault_path)}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    if _sync_lock.locked():
+        raise HTTPException(status_code=409, detail="Vault sync already in progress")
+    async with _sync_lock:
+        try:
+            return await run_in_threadpool(_sync_vault)
+        except Exception:
+            raise HTTPException(status_code=500, detail="Vault sync failed. Check server logs.")
 
 
 @app.get("/api/vault/consoles")
-async def api_consoles():
-    rows = _db().list_consoles()
-    return {"consoles": [dict(r) for r in rows]}
+def api_consoles():
+    db = _db()
+    try:
+        return {"consoles": [dict(r) for r in db.list_consoles()]}
+    finally:
+        db.close()
 
 
 @app.get("/api/vault/panels")
-async def api_panels():
-    rows = _db().list_panels()
-    return {"panels": [dict(r) for r in rows]}
+def api_panels():
+    db = _db()
+    try:
+        return {"panels": [dict(r) for r in db.list_panels()]}
+    finally:
+        db.close()

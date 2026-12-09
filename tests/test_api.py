@@ -47,8 +47,8 @@ class TestAPIUploadLimits:
             files = {"file": ("test.dtb", dtb_data, "application/octet-stream")}
             response = await client.post("/api/identify", files=files)
             # Should not return 400 or 413
-            assert response.status_code != 400
-            assert response.status_code != 413
+            assert response.status_code == 200
+            assert isinstance(response.json()["results"], list)
     
     async def test_rejects_oversized_file(self):
         """Should reject files exceeding size limit."""
@@ -88,14 +88,17 @@ class TestAPIUploadLimits:
 class TestAPISyncEndpoint:
     """Test sync endpoint warnings."""
     
-    async def test_sync_returns_warning(self):
-        """Sync endpoint should return warning about resource usage."""
+    async def test_sync_disabled_by_default(self, monkeypatch):
+        monkeypatch.delenv("DTB_DOCTOR_ADMIN_KEY", raising=False)
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.post("/api/sync")
-            # May succeed or fail depending on vault state, but should include warning
-            if response.status_code == 200:
-                data = response.json()
-                assert "warning" in data
+            assert response.status_code == 503
+
+    async def test_sync_rejects_wrong_key(self, monkeypatch):
+        monkeypatch.setenv("DTB_DOCTOR_ADMIN_KEY", "test-key")
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post("/api/sync", data={"admin_key": "wrong"})
+            assert response.status_code == 403
 
 
 class TestSecurityConstants:
@@ -112,3 +115,42 @@ class TestSecurityConstants:
         assert ".dtbo" in ALLOWED_EXTENSIONS
         # DTS disabled on public API for security (requires filesystem isolation)
         assert ".dts" not in ALLOWED_EXTENSIONS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["identify", "diagnose", "compare"])
+async def test_malformed_dtb_returns_400(endpoint):
+    bad = ("bad.dtb", b"not a DTB", "application/octet-stream")
+    files = {"file_a": bad, "file_b": bad} if endpoint == "compare" else {"file": bad}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/api/" + endpoint, files=files)
+        assert response.status_code == 400
+        assert "detail" in response.json()
+
+
+@pytest.mark.asyncio
+async def test_request_limit_without_content_length(monkeypatch):
+    import dtb_doctor.api as api
+    monkeypatch.setattr(api, "MAX_FILE_SIZE", 1024)
+
+    async def chunks():
+        yield b"--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.dtb\"\r\n\r\n"
+        for _ in range(70):
+            yield b"x" * 1024
+        yield b"\r\n--test--\r\n"
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/api/diagnose", content=chunks(),
+                                     headers={"content-type": "multipart/form-data; boundary=test"})
+        assert response.status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_api_compare_identical_dtb():
+    blob = make_test_dtb()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/api/compare", files={"file_a": ("a.dtb", blob), "file_b": ("b.dtb", blob)})
+        assert response.status_code == 200
+        assert response.json()["changed_properties"] == []
+        assert response.json()["added_nodes"] == []
+        assert response.json()["removed_nodes"] == []
