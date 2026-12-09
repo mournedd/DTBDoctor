@@ -131,7 +131,7 @@ def identify_file(dtb_path: str | Path, db: Optional[Database] = None, vault_pat
                 sha256=row["sha256"], score=score, exact=exact, matching=matching,
                 conflicting=conflicts, notes=notes,
             ))
-        return sorted(results, key=lambda r: (-r.score, not r.exact, -len(r.matching), r.path))
+        return sorted(results, key=lambda r: (-r.score, not r.exact, len(r.conflicting), -len(r.matching), r.path))
     finally:
         if owned_db:
             db.close()

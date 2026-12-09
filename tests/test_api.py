@@ -154,3 +154,18 @@ async def test_api_compare_identical_dtb():
         assert response.json()["changed_properties"] == []
         assert response.json()["added_nodes"] == []
         assert response.json()["removed_nodes"] == []
+
+
+@pytest.mark.asyncio
+async def test_browser_has_structured_results_and_safe_rendering():
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/")
+        assert response.status_code == 200
+        page = response.text
+        assert "function identifyView" in page
+        assert "function comparisonView" in page
+        assert "function diagnoseView" in page
+        assert "Download JSON" in page
+        assert "Overlay/symbol metadata" in page
+        assert "if(!response.ok)" in page
+        assert "innerHTML" not in page
