@@ -209,7 +209,9 @@ def api_identify(file: UploadFile = File(...)):
         db = _db()
         try:
             results = identify_file(path, db=db)
-            return {"results": [asdict(r) for r in results]}
+            shown = results[:max(20, sum(r.exact for r in results))]
+            return {"results": [asdict(r) for r in shown], "total_candidates": len(results),
+                    "returned": len(shown), "score_type": "heuristic_similarity"}
         finally:
             db.close()
 

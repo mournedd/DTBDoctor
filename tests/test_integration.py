@@ -183,3 +183,31 @@ def test_reference_values_not_reversed(tmp_path):
     assert diff.reference_value == rev.current_value
     assert diff.finding_type == "reference_mismatch"
     assert diff.severity == "info"
+
+
+def test_rank_panel_match_above_shared_compatible():
+    from dtb_doctor.identify import _score_candidate
+    features = {"soc": "rk3326", "compatible": "rockchip,rk3326-r36s-linux rockchip,rk3326",
+                "panel_init": "len773:a6cce3ac8d2f", "pmic": "rk817", "resolution": "640x480"}
+    common = {"soc": "rk3326", "root_compatible": features["compatible"], "pmic": "rk817", "resolution": "640x480"}
+    correct = dict(common, panel_init=features["panel_init"])
+    wrong = dict(common, panel_init="len123:000000000000")
+    weak = {"soc": "rk3326"}
+    a, matching, _ = _score_candidate(features, correct)
+    b, _, conflicts = _score_candidate(features, wrong)
+    c, _, _ = _score_candidate(features, weak)
+    assert a > b and a > c
+    assert "panel_init" in matching and "panel_init" in conflicts
+    assert b <= 0.35 and c == 0.15
+
+
+def test_real_panel_fingerprint_matches_index(vault_db):
+    path = VAULT / "R36S-Panel-4/dArkOSen/rk3326-r36s-linux.dtb"
+    if not path.exists():
+        pytest.skip("Panel 4 reference not synced")
+    result = identify_file(path, db=vault_db)
+    assert result[0].exact
+    features = extract_features(FDT.from_file(path))
+    row = vault_db.get_file("R36S-Panel-4/dArkOSen/rk3326-r36s-linux.dtb")
+    assert features["panel_init"] == row["panel_init"] == "len773:a6cce3ac8d2f"
+    assert all(r.score <= 0.35 for r in result if "panel_init" in r.conflicting)

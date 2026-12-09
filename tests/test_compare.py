@@ -295,3 +295,37 @@ def test_boolean_property_json_safe(tmp_path):
     change = next(p for p in result.changed_properties if p.prop_name == "test-boolean")
     assert change.old_val == "" and change.new_val is None
     assert json.loads(json.dumps(change.old_val)) == ""
+
+
+def test_clock_and_pinctrl_normalization_preserves_arguments(tmp_path):
+    source = tmp_path / "test.dts"
+    def tree(clock, cfg, arg):
+        source.write_text(f'''/dts-v1/;
+        / {{
+            clk {{ phandle = <{clock}>; #clock-cells = <1>; }};
+            cfg {{ phandle = <{cfg}>; }};
+            unused {{ linux,phandle = <{cfg + 1}>; }};
+            dev {{
+                clocks = <{clock} {arg}>;
+                pinctrl-0 = <{cfg}>;
+                rockchip,pins = <0 5 1 {cfg}>;
+            }};
+        }};''')
+        return FDT.parse(DTC.compile(source))
+    a = tree(1, 2, 5)
+    b = tree(10, 20, 5)
+    assert compare_fdt(a, b).changed_properties == []
+    c = tree(10, 20, 6)
+    changes = compare_fdt(a, c).changed_properties
+    assert len(changes) == 1 and changes[0].prop_name == "clocks"
+    assert changes[0].old_val == ["<phandle:/clk>", 5]
+    assert changes[0].new_val == ["<phandle:/clk>", 6]
+
+
+def test_added_phandle_metadata_not_semantic_change(tmp_path):
+    source = tmp_path / "test.dts"
+    source.write_text('/dts-v1/; / { dev {}; };')
+    a = FDT.parse(DTC.compile(source))
+    source.write_text('/dts-v1/; / { dev { phandle = <1>; }; };')
+    b = FDT.parse(DTC.compile(source))
+    assert compare_fdt(a, b).changed_properties == []

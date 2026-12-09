@@ -25,23 +25,31 @@ def _json_default(obj):
 
 
 def _identify(args):
-    db = Database()
-    results = identify_file(args.file, db=db)
+    results = identify_file(args.file)
+    total = len(results)
+    exact_count = sum(r.exact for r in results)
+    if not args.all:
+        results = results[:max(args.limit, exact_count)]
     if args.json:
-        print(json.dumps({"results": [{"path": r.path, "console": r.console, "os": r.os, "score": r.score,
-                           "exact": r.exact, "matching": r.matching, "notes": r.notes} for r in results]}, default=_json_default))
+        print(json.dumps({"results": results, "total_candidates": total, "returned": len(results),
+                          "score_type": "heuristic_similarity"}, default=_json_default))
     else:
         if not results:
             print("No matches found.")
             return
-        print(f"Found {len(results)} candidate(s) for {args.file}:")
+        print(f"Found {total} candidate(s) for {args.file}; showing {len(results)}:")
+        print("Scores are heuristic similarity, not probabilities or flashing recommendations.")
         for r in results:
             mark = "EXACT" if r.exact else f"{r.score:.2f}"
             print(f"  [{mark}] {r.console} ({r.os}) — {r.path}")
             for k, v in r.matching.items():
                 print(f"      {k}: {v}")
+            for k, v in r.conflicting.items():
+                print(f"      CONFLICT {k}: {v['input']} vs {v['candidate']}")
             for note in r.notes:
                 print(f"      NOTE: {note}")
+        if total > len(results):
+            print(f"Use --all for the remaining {total - len(results)} candidates.")
 
 
 def _inspect(args):
@@ -252,6 +260,8 @@ def main(argv: list[str] | None = None):
 
     p_identify = add_json(sub.add_parser("identify", help="Identify hardware from DTB"))
     p_identify.add_argument("file")
+    p_identify.add_argument("--limit", type=int, choices=range(1, 1001), metavar="N", default=20, help="Maximum approximate results shown (default: 20; exact matches always included)")
+    p_identify.add_argument("--all", action="store_true", help="Show all candidates")
     p_identify.set_defaults(func=_identify)
 
     p_inspect = add_json(sub.add_parser("inspect", help="Inspect DTB features"))
