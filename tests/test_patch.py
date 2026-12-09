@@ -329,3 +329,20 @@ class TestBuildPatch:
             orig_path.unlink(missing_ok=True)
             if zip_path.exists():
                 zip_path.unlink(missing_ok=True)
+
+
+def test_export_revalidates_actual_bytes(tmp_path):
+    original = tmp_path / "original.dtb"
+    original.write_bytes(make_test_dtb_with_multiple_status())
+    recipe = {"changes": [{"node": "/node_a", "property": "status", "value": '"reserved"'}]}
+    result = build_patch(original, recipe)
+    assert result["validation"]["semantic_check_ok"] is True
+    out = tmp_path / "hotfix.zip"
+    create_hotfix_zip(original, result["patched_dtb"], result["validation"], out)
+    import zipfile
+    with zipfile.ZipFile(out) as archive:
+        assert archive.read("patched.dtb") == result["patched_dtb"]
+        assert archive.read("rollback.dtb") == original.read_bytes()
+    with pytest.raises(ValueError, match="hashes"):
+        create_hotfix_zip(original, original.read_bytes(), result["validation"], tmp_path / "invalid.zip")
+    assert not (tmp_path / "invalid.zip").exists()

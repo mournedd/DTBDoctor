@@ -268,3 +268,22 @@ def test_soc_and_pmic_feature_extraction(tmp_path):
     features = extract_features(FDT.parse(DTC.compile(source)))
     assert features["soc"] == "rk3326"
     assert features["pmic"] == "rk817"
+
+
+def test_valid_empty_strings_block(tmp_path):
+    source = tmp_path / "empty.dts"
+    source.write_text('/dts-v1/;\n/ { };\n')
+    tree = FDT.parse(DTC.compile(source))
+    assert tree.root.properties == {}
+
+
+def test_reserve_map_must_terminate_before_structure(tmp_path):
+    import struct
+    from dtb_doctor.dtb import DTBFormatError
+    source = tmp_path / "reserve.dts"
+    source.write_text('/dts-v1/;\n/ { compatible = "test"; };\n')
+    data = bytearray(DTC.compile(source))
+    reserve_offset = struct.unpack_from(">I", data, 16)[0]
+    struct.pack_into(">QQ", data, reserve_offset, 1, 1)
+    with pytest.raises(DTBFormatError, match="Memory reserve map overrun"):
+        FDT.parse(bytes(data))

@@ -199,30 +199,39 @@ class FDT:
         
         # Validate version
         if version < 17:
-            # Older versions use different header format
-            size_dt_strings = totalsize - off_dt_strings
-            size_dt_struct = totalsize - off_dt_struct
+            if version != 16 or off_dt_strings < off_dt_struct:
+                raise DTBFormatError("Unsupported legacy DTB layout")
+            size_dt_strings = struct.unpack(">I", data[32:36])[0]
+            size_dt_struct = off_dt_strings - off_dt_struct
         else:
             if len(data) < 40:
                 raise DTBFormatError("Data too short for version 17+ header")
             size_dt_strings, size_dt_struct = struct.unpack(">2I", data[32:40])
         
         # Validate offsets and sizes
-        if off_mem_rsvmap >= totalsize or off_mem_rsvmap % 8 != 0:
+        if not 40 <= off_mem_rsvmap < totalsize or off_mem_rsvmap % 8 != 0:
             raise DTBFormatError(f"Invalid memory reserve map offset: {off_mem_rsvmap}")
-        if off_dt_struct >= totalsize or off_dt_struct % 4 != 0:
+        if not 40 <= off_dt_struct < totalsize or off_dt_struct % 4 != 0:
             raise DTBFormatError(f"Invalid struct offset: {off_dt_struct}")
-        if off_dt_strings >= totalsize:
+        if not 40 <= off_dt_strings <= totalsize or (off_dt_strings == totalsize and size_dt_strings != 0):
             raise DTBFormatError(f"Invalid strings offset: {off_dt_strings}")
         if off_dt_strings + size_dt_strings > totalsize:
             raise DTBFormatError(f"Strings block extends beyond totalsize")
         if off_dt_struct + size_dt_struct > totalsize:
             raise DTBFormatError(f"Struct block extends beyond totalsize")
 
+        struct_limit = off_dt_struct + size_dt_struct
+        strings_limit = off_dt_strings + size_dt_strings
+        if size_dt_strings and off_dt_struct < strings_limit and off_dt_strings < struct_limit:
+            raise DTBFormatError("Overlapping structure and strings blocks")
+        if off_dt_struct <= off_mem_rsvmap < struct_limit or off_dt_strings <= off_mem_rsvmap < strings_limit:
+            raise DTBFormatError("Memory reserve map overlaps another block")
+        reserve_limit = min([totalsize] + [offset for offset in (off_dt_struct, off_dt_strings)
+                                           if offset > off_mem_rsvmap])
         mem_reserve_map = []
         pos = off_mem_rsvmap
         while True:
-            if pos + 16 > len(data):
+            if pos + 16 > reserve_limit:
                 raise DTBFormatError("Memory reserve map overrun")
             addr, size = struct.unpack(">2Q", data[pos:pos + 16])
             pos += 16
@@ -237,9 +246,12 @@ class FDT:
             if off < 0 or off >= len(strings):
                 raise DTBFormatError(f"Property name offset {off} out of bounds")
             end = strings.find(b"\0", off)
-            if end == -1:
-                end = len(strings)
-            return strings[off:end].decode("utf-8", errors="replace")
+            if end == -1 or end == off:
+                raise DTBFormatError("Invalid or unterminated property name")
+            try:
+                return strings[off:end].decode("ascii")
+            except UnicodeDecodeError as exc:
+                raise DTBFormatError("Invalid property name encoding") from exc
 
         struct_end = off_dt_struct + size_dt_struct
         tokens = data[off_dt_struct:struct_end]
@@ -264,15 +276,22 @@ class FDT:
                 end = tokens.find(b"\0", i)
                 if end == -1:
                     raise DTBFormatError("Unterminated node name")
-                name = tokens[i:end].decode("utf-8", errors="replace")
+                try:
+                    name = tokens[i:end].decode("ascii")
+                except UnicodeDecodeError as exc:
+                    raise DTBFormatError("Invalid node name encoding") from exc
                 length = end - i + 1
                 i += (length + 3) & ~3  # Align to 4 bytes
                 
                 node = FDTNode(name=name)
                 if stack:
+                    if not name or "/" in name or name in stack[-1].children:
+                        raise DTBFormatError(f"Invalid or duplicate node name: {name}")
                     node._parent = stack[-1]
                     stack[-1].children[name] = node
                 else:
+                    if root is not None or name:
+                        raise DTBFormatError("Invalid or duplicate root node")
                     root = node
                 stack.append(node)
                 
@@ -300,8 +319,9 @@ class FDT:
                 prop_name = get_string(nameoff)
                 if not stack:
                     raise DTBFormatError("Property found outside of node")
-                if stack:
-                    stack[-1].properties[prop_name] = FDTProperty(name=prop_name, value=prop_value)
+                if prop_name in stack[-1].properties:
+                    raise DTBFormatError(f"Duplicate property: {prop_name}")
+                stack[-1].properties[prop_name] = FDTProperty(name=prop_name, value=prop_value)
                     
             elif token == FDT_NOP:
                 continue
