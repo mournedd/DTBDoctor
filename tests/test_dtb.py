@@ -2,12 +2,14 @@
 
 These tests do not depend on OpenDTBVault being synced.
 """
+import hashlib
 import tempfile
 from pathlib import Path
 
 import pytest
 
 from dtb_doctor.dtb import DTC, DTBError, DTBFormatError, FDT, FDTProperty
+from dtb_doctor.features import extract_panel_init, extract_features
 
 
 def make_minimal_dtb() -> bytes:
@@ -130,6 +132,44 @@ class TestFDT:
             dtb_path.unlink(missing_ok=True)
 
 
+class TestPanelFingerprinting:
+    """Test that panel init fingerprinting is deterministic."""
+    
+    def test_panel_init_deterministic(self):
+        """Panel init hash should be deterministic (SHA256, not Python hash())."""
+        # Create a mock node with init-sequence property
+        from dtb_doctor.dtb import FDTNode, FDTProperty
+        
+        test_data = b'\x01\x02\x03\x04\x05\x06\x07\x08'
+        node = FDTNode(name="panel")
+        node.properties["init-sequence"] = FDTProperty(name="init-sequence", value=test_data)
+        
+        # Extract fingerprint multiple times - should be identical
+        fp1 = extract_panel_init(node)
+        fp2 = extract_panel_init(node)
+        
+        assert fp1 is not None
+        assert fp1 == fp2
+        # Verify it uses SHA256 (16 hex chars after prefix)
+        assert fp1.startswith("len8:")
+        assert len(fp1) == len("len8:") + 16
+        
+    def test_panel_init_different_data_different_hash(self):
+        """Different init sequences should produce different fingerprints."""
+        from dtb_doctor.dtb import FDTNode, FDTProperty
+        
+        node1 = FDTNode(name="panel")
+        node1.properties["init-sequence"] = FDTProperty(name="init-sequence", value=b'\x01\x02\x03')
+        
+        node2 = FDTNode(name="panel")
+        node2.properties["init-sequence"] = FDTProperty(name="init-sequence", value=b'\x04\x05\x06')
+        
+        fp1 = extract_panel_init(node1)
+        fp2 = extract_panel_init(node2)
+        
+        assert fp1 != fp2
+
+
 class TestDTC:
     def test_available(self):
         assert DTC.available()
@@ -183,5 +223,20 @@ class TestDTC:
         try:
             with pytest.raises(DTCError):
                 DTC.compile(dts_path)
+        finally:
+            dts_path.unlink(missing_ok=True)
+
+    def test_compile_timeout(self):
+        """Test that compile has timeout parameter."""
+        # This test just verifies the timeout parameter exists
+        # We can't easily test actual timeout without a hanging process
+        dts = '/dts-v1/;\n/ { compatible = "test"; };\n'
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".dts", delete=False) as f:
+            f.write(dts)
+            dts_path = Path(f.name)
+        try:
+            # Should accept timeout parameter
+            result = DTC.compile(dts_path, timeout=30)
+            assert len(result) > 0
         finally:
             dts_path.unlink(missing_ok=True)

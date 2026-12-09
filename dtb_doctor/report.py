@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import os
 import re
 import tarfile
 import tempfile
@@ -17,62 +18,114 @@ class UnsafeArchiveError(Exception):
 MAX_TOTAL_SIZE = 50 * 1024 * 1024  # 50 MB
 MAX_FILE_SIZE = 5 * 1024 * 1024    # 5 MB per file
 MAX_FILES = 200
+MAX_COMPRESSION_RATIO = 100  # Prevent zip bombs
 
 
-def _check_path(member_name: str) -> bool:
-    """Prevent path traversal."""
-    p = Path(member_name)
-    try:
-        p.resolve().relative_to(Path("/"))
-    except ValueError:
+def _check_path(member_name: str, base: Path) -> bool:
+    """Prevent path traversal attacks.
+    
+    Ensures the resolved path stays within the base directory.
+    """
+    # Reject absolute paths
+    if os.path.isabs(member_name):
         return False
-    return ".." not in member_name.split("/")
+    
+    # Reject paths with ..
+    if ".." in member_name.split(os.sep) or ".." in member_name.split("/"):
+        return False
+    
+    # Normalize and verify it stays within base
+    try:
+        full_path = (base / member_name).resolve()
+        full_path.relative_to(base.resolve())
+        return True
+    except (ValueError, RuntimeError):
+        return False
 
 
 def extract_archive_safe(archive_path: Path) -> dict[str, bytes]:
-    """Securely extract a zip or tar archive, returning filename -> content mapping."""
+    """Securely extract a zip or tar archive, returning filename -> content mapping.
+    
+    Security measures:
+    - Path traversal prevention
+    - File size limits
+    - Total size limits
+    - Zip bomb detection (compression ratio check)
+    - Symlink and device node rejection
+    """
     total_size = 0
+    total_compressed_size = 0
     extracted: dict[str, bytes] = {}
     suffix = archive_path.suffix.lower()
+    
+    # Create a safe base directory for path resolution
+    safe_base = Path(tempfile.gettempdir()) / "dtb-doctor-extract"
+    safe_base.mkdir(parents=True, exist_ok=True)
 
     if suffix == ".zip":
         with zipfile.ZipFile(archive_path, "r") as zf:
             for info in zf.infolist():
                 if info.is_dir():
                     continue
-                if not _check_path(info.filename):
+                
+                # Check path traversal
+                if not _check_path(info.filename, safe_base):
                     raise UnsafeArchiveError(f"Path traversal detected: {info.filename}")
+                
+                # Limit file count
                 if len(extracted) >= MAX_FILES:
                     raise UnsafeArchiveError("Too many files in archive")
+                
+                # Check compressed size for zip bomb detection
+                total_compressed_size += info.compress_size
+                
+                # Check compression ratio (zip bomb detection)
+                if info.compress_size > 0 and info.file_size / info.compress_size > MAX_COMPRESSION_RATIO:
+                    raise UnsafeArchiveError(f"Suspicious compression ratio for {info.filename}")
+                
+                # Check file size
                 if info.file_size > MAX_FILE_SIZE:
                     raise UnsafeArchiveError(f"File too large: {info.filename}")
+                
                 total_size += info.file_size
                 if total_size > MAX_TOTAL_SIZE:
                     raise UnsafeArchiveError("Archive total size too large")
+                
                 data = zf.read(info.filename)
                 extracted[Path(info.filename).name] = data
 
     elif suffix in (".tar", ".gz", ".bz2", ".xz"):
-        mode = "r"
-        if suffix == ".gz":
-            mode = "r:gz"
-        elif suffix == ".bz2":
-            mode = "r:bz2"
-        elif suffix == ".xz":
-            mode = "r:xz"
+        mode = "r:*"  # Auto-detect compression
         with tarfile.open(archive_path, mode) as tf:
             for member in tf.getmembers():
+                # Reject non-regular files (symlinks, devices, etc.)
                 if not member.isfile():
                     continue
-                if not _check_path(member.name):
+                
+                # Reject symlinks explicitly
+                if member.issym() or member.islnk():
+                    raise UnsafeArchiveError(f"Symlinks not allowed: {member.name}")
+                
+                # Reject device nodes
+                if member.isdev():
+                    raise UnsafeArchiveError(f"Device nodes not allowed: {member.name}")
+                
+                # Check path traversal
+                if not _check_path(member.name, safe_base):
                     raise UnsafeArchiveError(f"Path traversal detected: {member.name}")
+                
+                # Limit file count
                 if len(extracted) >= MAX_FILES:
                     raise UnsafeArchiveError("Too many files in archive")
+                
+                # Check file size
                 if member.size > MAX_FILE_SIZE:
                     raise UnsafeArchiveError(f"File too large: {member.name}")
+                
                 total_size += member.size
                 if total_size > MAX_TOTAL_SIZE:
                     raise UnsafeArchiveError("Archive total size too large")
+                
                 f = tf.extractfile(member)
                 if f:
                     data = f.read()

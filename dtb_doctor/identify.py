@@ -34,6 +34,40 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _detect_conflicts(feats: dict, row: dict) -> dict[str, Any]:
+    """Detect conflicting hardware properties between input and candidate."""
+    conflicts = {}
+    
+    # Convert sqlite3.Row to dict if needed
+    if hasattr(row, "keys"):
+        row_dict = {k: row[k] for k in row.keys()}
+    else:
+        row_dict = dict(row)
+    
+    # PMIC conflict
+    if feats.get("pmic") and row_dict.get("pmic"):
+        if feats["pmic"] != row_dict["pmic"]:
+            conflicts["pmic"] = {"input": feats["pmic"], "candidate": row_dict["pmic"]}
+    
+    # Panel conflict (different panel families)
+    if feats.get("panel_compatible") and row_dict.get("panel_compatible"):
+        input_panel = feats["panel_compatible"].split()[0] if feats["panel_compatible"] else ""
+        cand_panel = row_dict["panel_compatible"].split()[0] if row_dict["panel_compatible"] else ""
+        if input_panel and cand_panel and input_panel != cand_panel:
+            # Check if they're from different manufacturers
+            input_mfg = input_panel.split(",")[0] if "," in input_panel else ""
+            cand_mfg = cand_panel.split(",")[0] if "," in cand_panel else ""
+            if input_mfg and cand_mfg and input_mfg != cand_mfg:
+                conflicts["panel"] = {"input": input_panel, "candidate": cand_panel}
+    
+    # SoC conflict (different families)
+    if feats.get("soc") and row_dict.get("soc"):
+        if feats["soc"] != row_dict["soc"]:
+            conflicts["soc"] = {"input": feats["soc"], "candidate": row_dict["soc"]}
+    
+    return conflicts
+
+
 def identify_file(dtb_path: str | Path, db: Optional[Database] = None, vault_path: Optional[Path] = None) -> list[MatchResult]:
     dtb_path = Path(dtb_path)
     db = db or Database()
@@ -58,6 +92,7 @@ def identify_file(dtb_path: str | Path, db: Optional[Database] = None, vault_pat
             score=1.0,
             exact=True,
             matching={"sha256": file_hash},
+            conflicting={},  # No conflicts on exact match
         )
         results.append(r)
         seen_paths.add(row["path"])
@@ -70,15 +105,20 @@ def identify_file(dtb_path: str | Path, db: Optional[Database] = None, vault_pat
                 continue
             score = 0.9
             matching = {"compatible": compat_str}
+            conflicts = _detect_conflicts(feats, row)
+            # Penalize score for conflicts
+            if conflicts:
+                score -= 0.2 * len(conflicts)
             results.append(MatchResult(
                 path=row["path"],
                 console=row["console"],
                 os=row["os"],
                 file_type=row["file_type"],
                 sha256=row["sha256"],
-                score=score,
+                score=max(score, 0.1),
                 exact=False,
                 matching=matching,
+                conflicting=conflicts,
             ))
             seen_paths.add(row["path"])
 
@@ -90,21 +130,27 @@ def identify_file(dtb_path: str | Path, db: Optional[Database] = None, vault_pat
                 continue
             score = 0.7
             matching = {"soc": soc}
+            conflicts = _detect_conflicts(feats, row)
             # Boost if panel init also matches
             pi = feats.get("panel_init", "")
             if pi and row["panel_init"] == pi:
                 score += 0.15
                 matching["panel_init"] = pi
+            # Penalize for conflicts
+            if conflicts:
+                score -= 0.2 * len(conflicts)
             results.append(MatchResult(
                 path=row["path"],
                 console=row["console"],
                 os=row["os"],
                 file_type=row["file_type"],
                 sha256=row["sha256"],
-                score=min(score, 0.95),
+                score=max(min(score, 0.95), 0.1),
                 exact=False,
                 matching=matching,
-                notes=["SoC match; panel init also matches" if pi and row["panel_init"] == pi else "SoC match only"],
+                conflicting=conflicts,
+                notes=["SoC match; panel init also matches" if pi and row["panel_init"] == pi else "SoC match only"] +
+                      ([f"CONFLICT: {k}" for k in conflicts] if conflicts else []),
             ))
             seen_paths.add(row["path"])
 
@@ -116,16 +162,21 @@ def identify_file(dtb_path: str | Path, db: Optional[Database] = None, vault_pat
                 continue
             score = 0.5
             matching = {"panel_init": pi}
+            conflicts = _detect_conflicts(feats, row)
+            if conflicts:
+                score -= 0.2 * len(conflicts)
             results.append(MatchResult(
                 path=row["path"],
                 console=row["console"],
                 os=row["os"],
                 file_type=row["file_type"],
                 sha256=row["sha256"],
-                score=score,
+                score=max(score, 0.1),
                 exact=False,
                 matching=matching,
-                notes=["Panel init sequence match does not guarantee identical wiring"],
+                conflicting=conflicts,
+                notes=["Panel init sequence match does not guarantee identical wiring"] +
+                      ([f"CONFLICT: {k}" for k in conflicts] if conflicts else []),
             ))
             seen_paths.add(row["path"])
 
@@ -135,6 +186,7 @@ def identify_file(dtb_path: str | Path, db: Optional[Database] = None, vault_pat
         for row in db.search_by_pmic(pmic):
             if row["path"] in seen_paths:
                 continue
+            conflicts = _detect_conflicts(feats, row)
             results.append(MatchResult(
                 path=row["path"],
                 console=row["console"],
@@ -144,7 +196,8 @@ def identify_file(dtb_path: str | Path, db: Optional[Database] = None, vault_pat
                 score=0.35,
                 exact=False,
                 matching={"pmic": pmic},
-                notes=["PMIC match"],
+                conflicting=conflicts,
+                notes=["PMIC match"] + ([f"CONFLICT: {k}" for k in conflicts] if conflicts else []),
             ))
             seen_paths.add(row["path"])
 

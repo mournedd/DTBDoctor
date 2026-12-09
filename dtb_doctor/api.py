@@ -20,6 +20,10 @@ from .identify import identify_file
 from .patch import build_patch, create_hotfix_zip
 from .vault import sync as vault_sync
 
+# Security limits
+MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
+ALLOWED_EXTENSIONS = {".dtb", ".dts", ".dtbo"}
+
 app = FastAPI(title="DTB Doctor", version="0.1.0")
 
 try:
@@ -115,10 +119,18 @@ document.getElementById('syncBtn').onclick=async()=>{document.getElementById('vr
 
 @app.post("/api/identify")
 async def api_identify(file: UploadFile = File(...)):
+    # Validate file extension
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"Invalid file type. Allowed: {', '.join(ALLOWED_EXTENSIONS)}")
+    
+    # Read with size limit
+    content = await file.read()
+    if len(content) > MAX_FILE_SIZE:
+        raise HTTPException(status_code=413, detail=f"File too large. Maximum size: {MAX_FILE_SIZE // (1024*1024)} MB")
+    
     db = _db()
-    suffix = Path(file.filename or "device.dtb").suffix
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        content = await file.read()
         tmp.write(content)
         tmp_path = Path(tmp.name)
     try:
@@ -131,11 +143,24 @@ async def api_identify(file: UploadFile = File(...)):
 
 @app.post("/api/compare")
 async def api_compare(file_a: UploadFile = File(...), file_b: UploadFile = File(...)):
-    with tempfile.NamedTemporaryFile(suffix=".dtb", delete=False) as tmp_a:
-        tmp_a.write(await file_a.read())
+    # Validate and read files with size limits
+    files_data = []
+    for i, file in enumerate([file_a, file_b], 1):
+        suffix = Path(file.filename or "").suffix.lower()
+        if suffix not in ALLOWED_EXTENSIONS:
+            raise HTTPException(status_code=400, detail=f"File {i}: Invalid file type. Allowed: {', '.join(ALLOWED_EXTENSIONS)}")
+        
+        content = await file.read()
+        if len(content) > MAX_FILE_SIZE:
+            raise HTTPException(status_code=413, detail=f"File {i} too large. Maximum size: {MAX_FILE_SIZE // (1024*1024)} MB")
+        
+        files_data.append((content, suffix))
+    
+    with tempfile.NamedTemporaryFile(suffix=files_data[0][1], delete=False) as tmp_a:
+        tmp_a.write(files_data[0][0])
         path_a = Path(tmp_a.name)
-    with tempfile.NamedTemporaryFile(suffix=".dtb", delete=False) as tmp_b:
-        tmp_b.write(await file_b.read())
+    with tempfile.NamedTemporaryFile(suffix=files_data[1][1], delete=False) as tmp_b:
+        tmp_b.write(files_data[1][0])
         path_b = Path(tmp_b.name)
     try:
         result = compare_dtb_files(str(path_a), str(path_b))
@@ -152,8 +177,18 @@ async def api_compare(file_a: UploadFile = File(...), file_b: UploadFile = File(
 
 @app.post("/api/diagnose")
 async def api_diagnose(file: UploadFile = File(...), symptom: str = Form("")):
-    with tempfile.NamedTemporaryFile(suffix=".dtb", delete=False) as tmp:
-        tmp.write(await file.read())
+    # Validate file extension
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"Invalid file type. Allowed: {', '.join(ALLOWED_EXTENSIONS)}")
+    
+    # Read with size limit
+    content = await file.read()
+    if len(content) > MAX_FILE_SIZE:
+        raise HTTPException(status_code=413, detail=f"File too large. Maximum size: {MAX_FILE_SIZE // (1024*1024)} MB")
+    
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        tmp.write(content)
         path = Path(tmp.name)
     try:
         fdt = FDT.from_file(path)
@@ -180,9 +215,11 @@ async def api_diagnose(file: UploadFile = File(...), symptom: str = Form("")):
 
 @app.post("/api/sync")
 async def api_sync():
+    # Note: This endpoint triggers a potentially expensive vault sync.
+    # In production, add authentication and rate limiting.
     try:
         vault_path = vault_sync(db=_db())
-        return {"status": "ok", "vault_path": str(vault_path)}
+        return {"status": "ok", "vault_path": str(vault_path), "warning": "Vault sync is resource-intensive. Use with caution."}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

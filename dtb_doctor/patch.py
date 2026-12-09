@@ -22,8 +22,11 @@ def generate_dts_diff(original_dts: str, patched_dts: str, label_a: str = "a", l
     ))
 
 
-def validate_compiled_dtb(original_path: Path, patched_dtb_bytes: bytes) -> dict[str, Any]:
-    """Validate a patched DTB by decompiling and semantically comparing."""
+def validate_compiled_dtb(original_path: Path, patched_dtb_bytes: bytes, expected_changes: Optional[list[dict]] = None) -> dict[str, Any]:
+    """Validate a patched DTB by decompiling and semantically comparing.
+    
+    If expected_changes is provided, verifies that only those specific properties changed.
+    """
     result = {
         "compile_ok": True,
         "decompile_ok": True,
@@ -31,7 +34,9 @@ def validate_compiled_dtb(original_path: Path, patched_dtb_bytes: bytes) -> dict
         "sha256_original": "",
         "sha256_patched": "",
         "differences_summary": {},
+        "changed_properties": [],
         "warnings": [],
+        "errors": [],
     }
     original_dtb = FDT.from_file(original_path)
     result["sha256_original"] = hashlib.sha256(original_path.read_bytes()).hexdigest()
@@ -55,8 +60,29 @@ def validate_compiled_dtb(original_path: Path, patched_dtb_bytes: bytes) -> dict
 
         diff = compare_fdt(original_dtb, round_fdt)
         result["differences_summary"] = diff.subsystem_summary
+        result["changed_properties"] = [
+            {"path": p.node_path, "prop": p.prop_name, "diff_type": p.diff_type}
+            for p in diff.changed_properties
+        ]
+        
         if not diff.changed_properties and not diff.added_nodes and not diff.removed_nodes:
             result["warnings"].append("No differences detected after patch application; verify recipe selected changes.")
+        
+        # Verify only expected changes were made
+        if expected_changes:
+            expected_set = {(c.get("node", ""), c.get("property", "")) for c in expected_changes}
+            actual_set = {(p.node_path, p.prop_name) for p in diff.changed_properties}
+            
+            unexpected = actual_set - expected_set
+            if unexpected:
+                result["semantic_check_ok"] = False
+                result["errors"].append(f"Unexpected property changes: {unexpected}")
+            
+            missing = expected_set - actual_set
+            if missing:
+                result["semantic_check_ok"] = False
+                result["errors"].append(f"Expected changes not found: {missing}")
+                
     except Exception as e:
         result["decompile_ok"] = False
         result["warnings"].append(f"Decompile/recompile error: {e}")
@@ -88,43 +114,68 @@ def create_hotfix_zip(original_path: Path, patched_dtb_bytes: bytes, report: dic
 
 
 def apply_property_change(dts_text: str, node_path: str, prop_name: str, new_value: str) -> str:
-    """Very conservative DTS text patch: replace a property value in a node."""
+    """Apply a property change to a specific node in DTS text.
+    
+    Uses a state machine to track node scope and only modify properties
+    within the correct node path.
+    """
+    import re
+    
     lines = dts_text.splitlines(keepends=True)
-    in_node = False
-    node_depth = 0
-    target_depth = node_path.count("/")
+    target_parts = [p for p in node_path.split('/') if p]  # Remove empty strings
     current_path = []
-    output = []
+    output_lines = []
     replaced = False
-
+    in_target_node = False
+    brace_depth = 0
+    target_brace_depth = 0
+    
     for line in lines:
         stripped = line.strip()
-        # Track node depth by counting braces (simplified)
-        # This is a naive text patch; for production a proper DTS parser would be better
-        # but for conservative single-property changes it works when node path is exact
-        if stripped.endswith("{"):
-            current_depth = len(current_path)
-            if current_depth < target_depth and stripped.startswith(current_path[current_depth] if current_depth < len(current_path) else ""):
-                pass  # heuristic not robust enough
-    # Fallback: simple regex for global property replacement under exact node label
-    # For a genuinely useful tool, we should use dtc -@ overlays or structured editing
-    # Here we implement a regex fallback
-    import re
-    # Convert /path/to/node to pattern
-    pattern = re.escape(node_path)
-    # Find the node block and replace property inside it
-    # This is best-effort; real implementation should parse dts AST
-    node_re = re.compile(r"(\s*" + re.escape(prop_name) + r"\s*=\s*)([^;]+)(;)")
-    # We need to limit to the correct node scope, which is hard with regex
-    # For now, replace first occurrence with a warning
-    match = node_re.search(dts_text)
-    if match:
-        start, end = match.span(2)
-        dts_text = dts_text[:start] + new_value + dts_text[end:]
-        replaced = True
+        
+        # Track node entry
+        if stripped.endswith('{') and not stripped.startswith('/'):
+            # Extract node name from line (handle labels like "node_name: name@0 {")
+            node_match = re.match(r'^(?:([\w@_.-]+):\s*)?([\w@_.-]+)\s*\{', stripped)
+            if node_match:
+                node_name = node_match.group(2)
+                if node_name and node_name not in ('/dts-v1/',):
+                    current_path.append(node_name)
+                    brace_depth += 1
+                    
+                    # Check if we're at the target node
+                    if current_path == target_parts:
+                        in_target_node = True
+                        target_brace_depth = brace_depth
+        
+        # Track node exit (handles both "}" and "};")
+        if stripped == '}' or stripped == '};':
+            if in_target_node and brace_depth == target_brace_depth:
+                in_target_node = False
+            if current_path:
+                current_path.pop()
+            brace_depth = max(0, brace_depth - 1)
+        
+        # Try to replace property if we're in the target node
+        if in_target_node and brace_depth == target_brace_depth:
+            # Match property assignment: prop_name = value;
+            prop_pattern = re.compile(r'^(\s*' + re.escape(prop_name) + r'\s*=\s*)([^;]+)(;.*)$')
+            match = prop_pattern.match(line)
+            if match:
+                # Preserve indentation and semicolon
+                indent = match.group(1)
+                semicolon = match.group(3)
+                new_line = f"{indent}{new_value}{semicolon}"
+                output_lines.append(new_line)
+                replaced = True
+                continue
+        
+        output_lines.append(line)
+    
     if not replaced:
-        raise ValueError(f"Could not locate property {prop_name} for replacement")
-    return dts_text
+        raise ValueError(f"Could not locate property '{prop_name}' in node '{node_path}'")
+    
+    return ''.join(output_lines)
 
 
 def build_patch(original_path: Path, recipe: dict[str, Any]) -> dict[str, Any]:
@@ -134,13 +185,17 @@ def build_patch(original_path: Path, recipe: dict[str, Any]) -> dict[str, Any]:
     original_dts = DTC.decompile(original_path)
     patched_dts = original_dts
 
-    for change in recipe.get("changes", []):
+    changes = recipe.get("changes", [])
+    expected_changes = []
+    
+    for change in changes:
         node_path = change.get("node", "")
         prop_name = change.get("property", "")
         new_value = change.get("value", "")
         if not node_path or not prop_name:
             continue
         patched_dts = apply_property_change(patched_dts, node_path, prop_name, new_value)
+        expected_changes.append({"node": node_path, "property": prop_name})
 
     with tempfile.NamedTemporaryFile(mode="w", suffix=".dts", delete=False) as dts_tmp:
         dts_tmp.write(patched_dts)
@@ -148,7 +203,7 @@ def build_patch(original_path: Path, recipe: dict[str, Any]) -> dict[str, Any]:
 
     try:
         patched_dtb = DTC.compile(dts_path)
-        validate = validate_compiled_dtb(original_path, patched_dtb)
+        validate = validate_compiled_dtb(original_path, patched_dtb, expected_changes if expected_changes else None)
         validate["compile_ok"] = True
     except Exception as e:
         validate = {

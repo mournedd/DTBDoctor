@@ -266,9 +266,23 @@ class FDT:
 
     @classmethod
     def from_file(cls, path: str | Path) -> "FDT":
+        """Parse a DTB file, or compile DTS to DTB first if needed."""
         path = Path(path)
-        data = path.read_bytes()
-        return cls.parse(data)
+        
+        # Check if it's a DTS file (text format)
+        suffix = path.suffix.lower()
+        if suffix == ".dts":
+            # Compile DTS to DTB
+            dtb_data = cls.compile(path)
+            return cls.parse(dtb_data)
+        elif suffix == ".dtbo":
+            # DTBO files are also binary DTB format
+            data = path.read_bytes()
+            return cls.parse(data)
+        else:
+            # Assume binary DTB
+            data = path.read_bytes()
+            return cls.parse(data)
 
     def resolve_phandles(self) -> dict[int, FDTNode]:
         phandle_map: dict[int, FDTNode] = {}
@@ -395,16 +409,16 @@ class DTC:
         return bool(
             Path("/usr/bin/dtc").exists()
             or Path("/usr/local/bin/dtc").exists()
-            or subprocess.run(["which", cls.DTC_BIN], capture_output=True).returncode == 0
+            or subprocess.run(["which", cls.DTC_BIN], capture_output=True, timeout=5).returncode == 0
         )
 
     @classmethod
-    def decompile(cls, dtb_path: str | Path, dts_path: Optional[str | Path] = None) -> str:
+    def decompile(cls, dtb_path: str | Path, dts_path: Optional[str | Path] = None, timeout: int = 30) -> str:
         if not cls.available():
             raise DTCError("dtc is not installed")
         dtb_path = Path(dtb_path)
         args = [cls.DTC_BIN, "-I", "dtb", "-O", "dts", "-o", "-", str(dtb_path)]
-        result = subprocess.run(args, capture_output=True, text=True)
+        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
         if result.returncode != 0:
             raise DTCError(f"dtc decompile failed: {result.stderr}")
         if dts_path is not None:
@@ -412,7 +426,7 @@ class DTC:
         return result.stdout
 
     @classmethod
-    def compile(cls, dts_path: str | Path, dtb_path: Optional[str | Path] = None, dtsi_paths: Optional[list[str | Path]] = None) -> bytes:
+    def compile(cls, dts_path: str | Path, dtb_path: Optional[str | Path] = None, dtsi_paths: Optional[list[str | Path]] = None, timeout: int = 30) -> bytes:
         if not cls.available():
             raise DTCError("dtc is not installed")
         dts_path = Path(dts_path)
@@ -420,7 +434,7 @@ class DTC:
         if dtsi_paths:
             for p in dtsi_paths:
                 args += ["-i", str(Path(p).parent)]
-        result = subprocess.run(args, capture_output=True)
+        result = subprocess.run(args, capture_output=True, timeout=timeout)
         if result.returncode != 0:
             stderr = result.stderr.decode("utf-8", errors="replace")
             raise DTCError(f"dtc compile failed: {stderr}")
@@ -429,9 +443,9 @@ class DTC:
         return result.stdout
 
     @classmethod
-    def validate(cls, dtb_path: str | Path) -> bool:
+    def validate(cls, dtb_path: str | Path, timeout: int = 30) -> bool:
         if not cls.available():
             raise DTCError("dtc is not installed")
         args = [cls.DTC_BIN, "-I", "dtb", str(dtb_path)]
-        result = subprocess.run(args, capture_output=True)
+        result = subprocess.run(args, capture_output=True, timeout=timeout)
         return result.returncode == 0

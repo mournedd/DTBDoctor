@@ -30,18 +30,46 @@ class ComparisonResult:
     removed_nodes: list[NodeDiff]
     changed_properties: list[PropertyDiff]
     subsystem_summary: dict[str, list[str]] = field(default_factory=dict)
+    memory_reservations_a: list[tuple[int, int]] = field(default_factory=list)
+    memory_reservations_b: list[tuple[int, int]] = field(default_factory=list)
+    memory_reservation_changed: bool = False
 
 
 def _prop_value_repr(prop: Optional[FDTProperty]) -> Any:
+    """Convert property value to comparable representation.
+    
+    Tries to detect the actual property type rather than defaulting to strings.
+    """
     if prop is None:
         return None
-    try:
-        return prop.as_strings()
-    except Exception:
+    
+    val = prop.value
+    if not val:
+        return []
+    
+    # Check if it's a string (null-terminated, printable)
+    if b'\x00' in val or (len(val) > 0 and all(32 <= b < 127 or b in (9, 10, 13) for b in val)):
+        try:
+            return prop.as_strings()
+        except Exception:
+            pass
+    
+    # Check if it's u32 array (length multiple of 4, big-endian)
+    if len(val) % 4 == 0 and len(val) >= 4:
         try:
             return prop.as_u32_list()
         except Exception:
-            return prop.value.hex()
+            pass
+    
+    # Check if it's u64 array
+    if len(val) % 8 == 0 and len(val) >= 8:
+        try:
+            return prop.as_u64_list()
+        except Exception:
+            pass
+    
+    # Default to hex representation for binary data
+    return val.hex()
 
 
 def _node_signature(node: FDTNode) -> str:
@@ -55,12 +83,49 @@ def _node_signature(node: FDTNode) -> str:
     return node.name
 
 
+def _normalize_phandle_value(prop: FDTProperty, phandle_map_a: dict[int, FDTNode], phandle_map_b: dict[int, FDTNode]) -> Any:
+    """Normalize phandle references to node paths for comparison."""
+    val = prop.value
+    if len(val) % 4 != 0:
+        return _prop_value_repr(prop)
+    
+    try:
+        u32s = prop.as_u32_list()
+    except Exception:
+        return _prop_value_repr(prop)
+    
+    # Check if any u32 values are phandle references
+    normalized = []
+    for u32 in u32s:
+        if u32 in phandle_map_a or u32 in phandle_map_b:
+            # This is a phandle reference - normalize to node path
+            node = phandle_map_a.get(u32) or phandle_map_b.get(u32)
+            if node:
+                normalized.append(f"<phandle:{node.path()}>")
+            else:
+                normalized.append(u32)
+        else:
+            normalized.append(u32)
+    
+    return normalized
+
+
 def compare_fdt(a: FDT, b: FDT) -> ComparisonResult:
     result = ComparisonResult(
         added_nodes=[],
         removed_nodes=[],
         changed_properties=[],
     )
+
+    # Resolve phandles for normalization
+    phandles_a = a.resolve_phandles()
+    phandles_b = b.resolve_phandles()
+
+    # Compare memory reservations
+    result.memory_reservations_a = list(a.mem_reserve_map)
+    result.memory_reservations_b = list(b.mem_reserve_map)
+    if set(a.mem_reserve_map) != set(b.mem_reserve_map):
+        result.memory_reservation_changed = True
 
     nodes_a = {path: node for path, node in a.root.walk()}
     nodes_b = {path: node for path, node in b.root.walk()}
@@ -108,9 +173,9 @@ def compare_fdt(a: FDT, b: FDT) -> ComparisonResult:
                     diff_type="removed",
                 ))
             else:
-                # Both exist - compare semantically
-                val_a = _prop_value_repr(prop_a)
-                val_b = _prop_value_repr(prop_b)
+                # Both exist - compare semantically with phandle normalization
+                val_a = _normalize_phandle_value(prop_a, phandles_a, phandles_b)
+                val_b = _normalize_phandle_value(prop_b, phandles_a, phandles_b)
                 if val_a != val_b:
                     result.changed_properties.append(PropertyDiff(
                         node_path=path,

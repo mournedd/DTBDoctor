@@ -12,18 +12,18 @@ from .db import Database
 DEFAULT_VAULT_PATH = Path.home() / ".cache" / "dtb-doctor" / "opendtbvault"
 
 
-def _git(*args: str, cwd: Path) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True)
+def _git(*args: str, cwd: Path, timeout: int = 60) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, timeout=timeout)
 
 
-def clone_or_update(remote: str = "https://github.com/andr36oid/opendtbvault.git", local: Optional[Path] = None) -> Path:
+def clone_or_update(remote: str = "https://github.com/andr36oid/opendtbvault.git", local: Optional[Path] = None, timeout: int = 120) -> Path:
     local = local or DEFAULT_VAULT_PATH
     if local.exists() and (local / ".git").exists():
-        _git("fetch", "origin", cwd=local)
-        _git("reset", "--hard", "origin/main", cwd=local)
+        _git("fetch", "origin", cwd=local, timeout=timeout)
+        _git("reset", "--hard", "origin/main", cwd=local, timeout=timeout)
     else:
         local.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", "clone", "--depth", "1", remote, str(local)], check=True)
+        subprocess.run(["git", "clone", "--depth", "1", remote, str(local)], check=True, timeout=timeout)
     return local
 
 
@@ -69,7 +69,7 @@ def verify_sha256sums(vault_path: Path) -> tuple[list[str], list[str]]:
     return ok, bad
 
 
-def sync(vault_path: Optional[Path] = None, db: Optional[Database] = None, force: bool = False) -> Path:
+def sync(vault_path: Optional[Path] = None, db: Optional[Database] = None, force: bool = False, verify_checksums: bool = True) -> Path:
     vault_path = vault_path or DEFAULT_VAULT_PATH
     db = db or Database()
     vault_path = clone_or_update(local=vault_path)
@@ -77,6 +77,12 @@ def sync(vault_path: Optional[Path] = None, db: Optional[Database] = None, force
     state = db.get_sync_state()
     if not force and state.get("commit_hash") == commit:
         return vault_path
+
+    # Enforce checksum verification to detect corruption or tampering
+    if verify_checksums:
+        ok, bad = verify_sha256sums(vault_path)
+        if bad:
+            raise RuntimeError(f"Vault checksum verification failed for {len(bad)} file(s): {', '.join(bad[:5])}")
 
     db.clear_all()
     db.import_index_tsv(vault_path / "index.tsv")

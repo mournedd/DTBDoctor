@@ -1,13 +1,14 @@
 """Hardware feature extraction from parsed device trees."""
 from __future__ import annotations
 
+import hashlib
 from typing import Any, Optional
 
 from .dtb import FDT, FDTNode
 
 
 def extract_panel_init(node: FDTNode) -> Optional[str]:
-    """Extract panel init sequence as a hashable string."""
+    """Extract panel init sequence as a deterministic hashable string."""
     # Look for init-sequence or panel-init-sequence property
     p = node.properties.get("init-sequence")
     if p is None:
@@ -19,8 +20,9 @@ def extract_panel_init(node: FDTNode) -> Optional[str]:
     val = p.value
     if not val:
         return None
-    h = hash(val)
-    return f"len{len(val)}:{abs(h):x}"
+    # Use SHA256 for deterministic hashing (Python's hash() is randomized per-process)
+    h = hashlib.sha256(val).hexdigest()[:16]
+    return f"len{len(val)}:{h}"
 
 
 def extract_gpio_info(node: FDTNode) -> dict[str, Any]:
