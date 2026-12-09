@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dtb-doctor"
+version = "0.1.0"
+description = "Intelligent Device Tree Diagnostics for retro handhelds and embedded Linux"
+readme = "README.md"
+license = {text = "MIT"}
+authors = [
+    {name = "mournedd", email = ""}
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Embedded Systems",
+]
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.100",
+    "uvicorn[standard]>=0.23",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "httpx>=0.24",
+]
+
+[project.scripts]
+dtb-doctor = "dtb_doctor.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/mournedd/DTBDoctor"
+Repository = "https://github.com/mournedd/DTBDoctor"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["dtb_doctor*"]

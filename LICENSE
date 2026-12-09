@@ -1,0 +1,39 @@
+MIT License
+
+Copyright (c) 2025 DTB Doctor Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+Upstream Data Attribution
+
+DTB Doctor consumes data from OpenDTBVault (https://github.com/andr36oid/opendtbvault),
+maintained by andr36oid and contributors.
+
+The device tree files, decompiled sources and metadata in OpenDTBVault originate
+from multiple upstream projects, including:
+- Linux kernel device trees (GPL-2.0 or MIT)
+- U-Boot device trees (GPL-2.0)
+- Custom firmware distributions (various licenses, documented in OpenDTBVault/SOURCES.md)
+
+DTB Doctor does not modify, relicense or redistribute the upstream vault data.
+It clones the repository verbatim into a local cache and preserves all upstream
+attribution, licensing and checksum files. Users are responsible for complying
+with the licenses of any upstream files they use.
