@@ -150,9 +150,9 @@ class TestPanelFingerprinting:
         
         assert fp1 is not None
         assert fp1 == fp2
-        # Verify it uses SHA256 (16 hex chars after prefix)
+        # Verify format matches OpenDTBVault: len{bytes}:{12 hex chars}
         assert fp1.startswith("len8:")
-        assert len(fp1) == len("len8:") + 16
+        assert len(fp1) == len("len8:") + 12  # 12 hex chars to match upstream
         
     def test_panel_init_different_data_different_hash(self):
         """Different init sequences should produce different fingerprints."""

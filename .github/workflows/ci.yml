@@ -28,10 +28,8 @@ jobs:
       - name: Sync reference vault
         run: |
           dtb-doctor sync --force
-      - name: Run unit tests
-        run: pytest tests/test_dtb.py -v
-      - name: Run integration tests
-        run: pytest tests/test_integration.py -v
+      - name: Run all tests
+        run: pytest tests/ -v --tb=short
       - name: Run CLI smoke tests
         run: |
           dtb-doctor inspect ~/.cache/dtb-doctor/opendtbvault/R36S-Panel-4/dArkOSen/rk3326-r36s-linux.dtb

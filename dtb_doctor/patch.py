@@ -94,7 +94,22 @@ def validate_compiled_dtb(original_path: Path, patched_dtb_bytes: bytes, expecte
     return result
 
 
-def create_hotfix_zip(original_path: Path, patched_dtb_bytes: bytes, report: dict[str, Any], out_path: Path):
+def create_hotfix_zip(original_path: Path, patched_dtb_bytes: bytes, report: dict[str, Any], out_path: Path, require_valid: bool = True):
+    """Create hotfix ZIP package.
+    
+    Args:
+        original_path: Path to original DTB file
+        patched_dtb_bytes: Patched DTB binary data
+        report: Validation report from validate_compiled_dtb()
+        out_path: Output ZIP file path
+        require_valid: If True, raise ValueError if validation fails (default: True)
+    """
+    # Enforce validation before export
+    if require_valid:
+        if not report.get("compile_ok") or not report.get("semantic_check_ok"):
+            errors = report.get("errors", [])
+            raise ValueError(f"Cannot export invalid patch: {', '.join(errors) if errors else 'validation failed'}")
+    
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("patched.dtb", patched_dtb_bytes)
         zf.writestr("rollback.dtb", original_path.read_bytes())

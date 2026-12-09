@@ -54,6 +54,7 @@ def make_dtb_with_memory_reservations() -> tuple[bytes, bytes]:
 def make_dtb_with_phandles() -> tuple[bytes, bytes]:
     """Create two DTBs with same structure but different phandle values."""
     # These should be semantically equivalent despite different phandle numbers
+    # Use a property name ending in -phandle to ensure it's recognized as a phandle reference
     dts_a = """/dts-v1/;
 / {
     compatible = "test,device";
@@ -66,7 +67,7 @@ def make_dtb_with_phandles() -> tuple[bytes, bytes]:
     node_b {
         phandle = <0x02>;
         compatible = "test,node-b";
-        ref = <&node_a>;
+        sound-dai-phandle = <&node_a>;
     };
 };
 """
@@ -82,7 +83,7 @@ def make_dtb_with_phandles() -> tuple[bytes, bytes]:
     node_b {
         phandle = <0x20>;  /* Different phandle value */
         compatible = "test,node-b";
-        ref = <&node_a>;
+        sound-dai-phandle = <&node_a>;
     };
 };
 """
@@ -162,10 +163,10 @@ class TestPhandleNormalization:
         
         result = compare_fdt(fdt_a, fdt_b)
         
-        # The phandle references should be normalized, so no differences in ref property
-        ref_changes = [p for p in result.changed_properties if p.prop_name == "ref"]
-        # Should have no changes to ref properties since they point to same logical node
-        assert len(ref_changes) == 0
+        # The phandle references should be normalized, so no differences in phandle properties
+        phandle_changes = [p for p in result.changed_properties if "phandle" in p.prop_name]
+        # Should have no changes to phandle properties since they point to same logical node
+        assert len(phandle_changes) == 0
 
 
 class TestBinaryProperties:

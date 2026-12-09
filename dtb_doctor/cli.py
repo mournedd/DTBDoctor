@@ -72,6 +72,11 @@ def _compare(args):
             "removed_nodes": [{"path": n.node_path, "type": n.diff_type} for n in result.removed_nodes],
             "changed_properties": [{"path": p.node_path, "prop": p.prop_name, "old": p.old_val, "new": p.new_val} for p in result.changed_properties],
             "subsystem_summary": result.subsystem_summary,
+            "memory_reservations": {
+                "file_a": [{"address": addr, "size": size} for addr, size in result.memory_reservations_a],
+                "file_b": [{"address": addr, "size": size} for addr, size in result.memory_reservations_b],
+                "changed": result.memory_reservation_changed,
+            },
         }
         print(json.dumps(data, indent=2, default=_json_default))
     else:
@@ -79,6 +84,10 @@ def _compare(args):
         print(f"Added nodes: {len(result.added_nodes)}")
         print(f"Removed nodes: {len(result.removed_nodes)}")
         print(f"Changed properties: {len(result.changed_properties)}")
+        if result.memory_reservation_changed:
+            print(f"Memory reservations CHANGED:")
+            print(f"  File A: {len(result.memory_reservations_a)} regions")
+            print(f"  File B: {len(result.memory_reservations_b)} regions")
         for subsys, items in result.subsystem_summary.items():
             print(f"\n  [{subsys}]")
             for item in items[:10]:
@@ -131,10 +140,28 @@ def _patch(args):
     with open(args.recipe, "r", encoding="utf-8") as f:
         recipe = json.load(f)
     result = build_patch(Path(args.file), recipe)
-    if not result["validation"].get("compile_ok"):
-        print("Patch compilation failed.")
-        print(json.dumps(result["validation"], indent=2))
+    
+    # Check all validation stages - fail closed
+    validation = result.get("validation", {})
+    errors = []
+    
+    if not validation.get("compile_ok"):
+        errors.append("Patch compilation failed")
+    if not validation.get("decompile_ok"):
+        errors.append("Decompile verification failed")
+    if not validation.get("semantic_check_ok"):
+        errors.append("Semantic validation failed - unexpected property changes detected")
+    if validation.get("errors"):
+        errors.extend(validation["errors"])
+    
+    if errors:
+        print("ERROR: Patch validation failed:")
+        for err in errors:
+            print(f"  - {err}")
+        print("\nFull validation report:")
+        print(json.dumps(validation, indent=2))
         sys.exit(1)
+    
     out = Path(args.out) if args.out else Path("hotfix.zip")
     create_hotfix_zip(Path(args.file), result["patched_dtb"], result["validation"], out)
     print(f"Hotfix written to {out}")

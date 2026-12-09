@@ -8,7 +8,11 @@ from .dtb import FDT, FDTNode
 
 
 def extract_panel_init(node: FDTNode) -> Optional[str]:
-    """Extract panel init sequence as a deterministic hashable string."""
+    """Extract panel init sequence as a deterministic hashable string.
+    
+    Matches OpenDTBVault panel fingerprint format: len{bytes}:{12 hex chars}
+    Uses SHA256 truncated to 12 characters for compatibility.
+    """
     # Look for init-sequence or panel-init-sequence property
     p = node.properties.get("init-sequence")
     if p is None:
@@ -20,8 +24,8 @@ def extract_panel_init(node: FDTNode) -> Optional[str]:
     val = p.value
     if not val:
         return None
-    # Use SHA256 for deterministic hashing (Python's hash() is randomized per-process)
-    h = hashlib.sha256(val).hexdigest()[:16]
+    # Use SHA256 truncated to 12 hex chars to match OpenDTBVault format
+    h = hashlib.sha256(val).hexdigest()[:12]
     return f"len{len(val)}:{h}"
 
 

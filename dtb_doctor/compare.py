@@ -83,8 +83,36 @@ def _node_signature(node: FDTNode) -> str:
     return node.name
 
 
+def _is_phandle_property(prop_name: str) -> bool:
+    """Check if a property name is known to contain phandle references.
+    
+    Based on device tree binding conventions.
+    """
+    # Explicit phandle properties
+    if prop_name in ("phandle", "linux,phandle"):
+        return True
+    # Properties ending in -phandle (e.g., "sound-dai-phandle")
+    if prop_name.endswith("-phandle"):
+        return True
+    # Common phandle-containing properties
+    if prop_name in ("gpios", "gpio", "pinctrl-0", "pinctrl-1", "pinctrl-2",
+                     "pinctrl-names", "clocks", "resets", "interrupt-parent",
+                     "phys", "phy", "vmmc-supply", "vqmmc-supply",
+                     "power-domains", "io-domains", "sound-dai"):
+        return True
+    return False
+
+
 def _normalize_phandle_value(prop: FDTProperty, phandle_map_a: dict[int, FDTNode], phandle_map_b: dict[int, FDTNode]) -> Any:
-    """Normalize phandle references to node paths for comparison."""
+    """Normalize phandle references to node paths for comparison.
+    
+    Only normalizes properties known to contain phandle references.
+    Preserves ordinary numeric values and raw binary data.
+    """
+    # Only normalize known phandle-containing properties
+    if not _is_phandle_property(prop.name):
+        return _prop_value_repr(prop)
+    
     val = prop.value
     if len(val) % 4 != 0:
         return _prop_value_repr(prop)
@@ -94,7 +122,7 @@ def _normalize_phandle_value(prop: FDTProperty, phandle_map_a: dict[int, FDTNode
     except Exception:
         return _prop_value_repr(prop)
     
-    # Check if any u32 values are phandle references
+    # Normalize phandle references in this property
     normalized = []
     for u32 in u32s:
         if u32 in phandle_map_a or u32 in phandle_map_b:
@@ -105,6 +133,7 @@ def _normalize_phandle_value(prop: FDTProperty, phandle_map_a: dict[int, FDTNode
             else:
                 normalized.append(u32)
         else:
+            # Not a phandle reference - keep as numeric value
             normalized.append(u32)
     
     return normalized

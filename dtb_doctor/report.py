@@ -52,10 +52,13 @@ def extract_archive_safe(archive_path: Path) -> dict[str, bytes]:
     - Total size limits
     - Zip bomb detection (compression ratio check)
     - Symlink and device node rejection
+    - Duplicate filename detection
+    - Streamed extraction with early termination
     """
     total_size = 0
     total_compressed_size = 0
     extracted: dict[str, bytes] = {}
+    seen_basenames: set[str] = set()
     suffix = archive_path.suffix.lower()
     
     # Create a safe base directory for path resolution
@@ -64,16 +67,26 @@ def extract_archive_safe(archive_path: Path) -> dict[str, bytes]:
 
     if suffix == ".zip":
         with zipfile.ZipFile(archive_path, "r") as zf:
+            # First pass: validate all entries before extracting
             for info in zf.infolist():
                 if info.is_dir():
                     continue
+                
+                basename = Path(info.filename).name
+                if not basename:
+                    continue
+                
+                # Check for duplicate basenames
+                if basename in seen_basenames:
+                    raise UnsafeArchiveError(f"Duplicate filename in archive: {basename}")
+                seen_basenames.add(basename)
                 
                 # Check path traversal
                 if not _check_path(info.filename, safe_base):
                     raise UnsafeArchiveError(f"Path traversal detected: {info.filename}")
                 
                 # Limit file count
-                if len(extracted) >= MAX_FILES:
+                if len(seen_basenames) > MAX_FILES:
                     raise UnsafeArchiveError("Too many files in archive")
                 
                 # Check compressed size for zip bomb detection
@@ -90,13 +103,22 @@ def extract_archive_safe(archive_path: Path) -> dict[str, bytes]:
                 total_size += info.file_size
                 if total_size > MAX_TOTAL_SIZE:
                     raise UnsafeArchiveError("Archive total size too large")
-                
+            
+            # Second pass: extract validated entries
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                basename = Path(info.filename).name
+                if not basename or basename not in seen_basenames:
+                    continue
                 data = zf.read(info.filename)
-                extracted[Path(info.filename).name] = data
+                extracted[basename] = data
 
     elif suffix in (".tar", ".gz", ".bz2", ".xz"):
         mode = "r:*"  # Auto-detect compression
         with tarfile.open(archive_path, mode) as tf:
+            # First pass: validate all members before extracting
+            members_to_extract = []
             for member in tf.getmembers():
                 # Reject non-regular files (symlinks, devices, etc.)
                 if not member.isfile():
@@ -110,13 +132,22 @@ def extract_archive_safe(archive_path: Path) -> dict[str, bytes]:
                 if member.isdev():
                     raise UnsafeArchiveError(f"Device nodes not allowed: {member.name}")
                 
+                basename = Path(member.name).name
+                if not basename:
+                    continue
+                
+                # Check for duplicate basenames
+                if basename in seen_basenames:
+                    raise UnsafeArchiveError(f"Duplicate filename in archive: {basename}")
+                
                 # Check path traversal
                 if not _check_path(member.name, safe_base):
                     raise UnsafeArchiveError(f"Path traversal detected: {member.name}")
                 
                 # Limit file count
-                if len(extracted) >= MAX_FILES:
+                if len(seen_basenames) >= MAX_FILES:
                     raise UnsafeArchiveError("Too many files in archive")
+                seen_basenames.add(basename)
                 
                 # Check file size
                 if member.size > MAX_FILE_SIZE:
@@ -126,6 +157,10 @@ def extract_archive_safe(archive_path: Path) -> dict[str, bytes]:
                 if total_size > MAX_TOTAL_SIZE:
                     raise UnsafeArchiveError("Archive total size too large")
                 
+                members_to_extract.append(member)
+            
+            # Second pass: extract validated members
+            for member in members_to_extract:
                 f = tf.extractfile(member)
                 if f:
                     data = f.read()

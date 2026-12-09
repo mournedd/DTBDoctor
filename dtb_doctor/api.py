@@ -169,6 +169,11 @@ async def api_compare(file_a: UploadFile = File(...), file_b: UploadFile = File(
             "removed_nodes": [{"path": n.node_path} for n in result.removed_nodes],
             "changed_properties": [{"path": p.node_path, "prop": p.prop_name, "old": p.old_val, "new": p.new_val} for p in result.changed_properties],
             "subsystem_summary": result.subsystem_summary,
+            "memory_reservations": {
+                "file_a": [{"address": addr, "size": size} for addr, size in result.memory_reservations_a],
+                "file_b": [{"address": addr, "size": size} for addr, size in result.memory_reservations_b],
+                "changed": result.memory_reservation_changed,
+            },
         }
     finally:
         path_a.unlink(missing_ok=True)
@@ -214,12 +219,27 @@ async def api_diagnose(file: UploadFile = File(...), symptom: str = Form("")):
 
 
 @app.post("/api/sync")
-async def api_sync():
-    # Note: This endpoint triggers a potentially expensive vault sync.
-    # In production, add authentication and rate limiting.
+async def api_sync(admin_key: str = Form(default="")):
+    """Synchronize the reference vault.
+    
+    SECURITY: This endpoint is disabled by default. Set DTB_DOCTOR_ADMIN_KEY
+    environment variable to enable with authentication.
+    """
+    import os
+    
+    admin_key_env = os.environ.get("DTB_DOCTOR_ADMIN_KEY", "")
+    if not admin_key_env:
+        raise HTTPException(
+            status_code=503,
+            detail="Vault sync is disabled. Set DTB_DOCTOR_ADMIN_KEY to enable."
+        )
+    
+    if admin_key != admin_key_env:
+        raise HTTPException(status_code=403, detail="Invalid admin key")
+    
     try:
         vault_path = vault_sync(db=_db())
-        return {"status": "ok", "vault_path": str(vault_path), "warning": "Vault sync is resource-intensive. Use with caution."}
+        return {"status": "ok", "vault_path": str(vault_path)}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

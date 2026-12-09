@@ -174,16 +174,50 @@ class FDT:
 
     @staticmethod
     def parse(data: bytes) -> "FDT":
+        """Parse a DTB binary with comprehensive validation.
+        
+        Validates:
+        - Total size and header offsets
+        - Block boundaries and alignment
+        - Property name offsets
+        - Node nesting and termination
+        - Mandatory FDT_END token
+        """
         if len(data) < 40:
-            raise DTBFormatError("Data too short for DTB header")
+            raise DTBFormatError("Data too short for DTB header (minimum 40 bytes)")
+        
         magic, totalsize, off_dt_struct, off_dt_strings, off_mem_rsvmap, version, last_comp_version, boot_cpuid_phys = struct.unpack(">8I", data[:32])
+        
         if magic != FDT_MAGIC:
-            raise DTBFormatError(f"Bad DTB magic: 0x{magic:08x}")
-        if version >= 17:
-            size_dt_strings, size_dt_struct = struct.unpack(">2I", data[32:40])
-        else:
+            raise DTBFormatError(f"Bad DTB magic: 0x{magic:08x} (expected 0x{FDT_MAGIC:08x})")
+        
+        # Validate totalsize
+        if totalsize > len(data):
+            raise DTBFormatError(f"Declared totalsize ({totalsize}) exceeds actual data size ({len(data)})")
+        if totalsize < 40:
+            raise DTBFormatError(f"Invalid totalsize: {totalsize}")
+        
+        # Validate version
+        if version < 17:
+            # Older versions use different header format
             size_dt_strings = totalsize - off_dt_strings
             size_dt_struct = totalsize - off_dt_struct
+        else:
+            if len(data) < 40:
+                raise DTBFormatError("Data too short for version 17+ header")
+            size_dt_strings, size_dt_struct = struct.unpack(">2I", data[32:40])
+        
+        # Validate offsets and sizes
+        if off_mem_rsvmap >= totalsize or off_mem_rsvmap % 8 != 0:
+            raise DTBFormatError(f"Invalid memory reserve map offset: {off_mem_rsvmap}")
+        if off_dt_struct >= totalsize or off_dt_struct % 4 != 0:
+            raise DTBFormatError(f"Invalid struct offset: {off_dt_struct}")
+        if off_dt_strings >= totalsize:
+            raise DTBFormatError(f"Invalid strings offset: {off_dt_strings}")
+        if off_dt_strings + size_dt_strings > totalsize:
+            raise DTBFormatError(f"Strings block extends beyond totalsize")
+        if off_dt_struct + size_dt_struct > totalsize:
+            raise DTBFormatError(f"Struct block extends beyond totalsize")
 
         mem_reserve_map = []
         pos = off_mem_rsvmap
@@ -200,6 +234,8 @@ class FDT:
         strings = data[off_dt_strings:strings_end]
 
         def get_string(off: int) -> str:
+            if off < 0 or off >= len(strings):
+                raise DTBFormatError(f"Property name offset {off} out of bounds")
             end = strings.find(b"\0", off)
             if end == -1:
                 end = len(strings)
@@ -211,16 +247,27 @@ class FDT:
         stack: list[FDTNode] = []
         root: Optional[FDTNode] = None
         i = 0
+        max_depth = 64  # Prevent stack overflow from deeply nested nodes
+        found_end = False
+        
         while i < len(tokens):
+            if i + 4 > len(tokens):
+                raise DTBFormatError("Truncated token at end of struct block")
+            
             token = struct.unpack(">I", tokens[i:i + 4])[0]
             i += 4
+            
             if token == FDT_BEGIN_NODE:
+                if len(stack) >= max_depth:
+                    raise DTBFormatError(f"Node nesting depth exceeds maximum ({max_depth})")
+                
                 end = tokens.find(b"\0", i)
                 if end == -1:
                     raise DTBFormatError("Unterminated node name")
                 name = tokens[i:end].decode("utf-8", errors="replace")
                 length = end - i + 1
-                i += (length + 3) & ~3
+                i += (length + 3) & ~3  # Align to 4 bytes
+                
                 node = FDTNode(name=name)
                 if stack:
                     node._parent = stack[-1]
@@ -228,30 +275,48 @@ class FDT:
                 else:
                     root = node
                 stack.append(node)
+                
             elif token == FDT_END_NODE:
                 if not stack:
-                    raise DTBFormatError("Unexpected END_NODE")
+                    raise DTBFormatError("Unexpected END_NODE without matching BEGIN_NODE")
                 stack.pop()
+                
             elif token == FDT_PROP:
                 if len(tokens) < i + 8:
                     raise DTBFormatError("Truncated property header")
                 prop_len, nameoff = struct.unpack(">2I", tokens[i:i + 8])
                 i += 8
+                
+                if prop_len > size_dt_struct:  # Sanity check
+                    raise DTBFormatError(f"Property length {prop_len} exceeds struct block size")
                 if len(tokens) < i + prop_len:
                     raise DTBFormatError("Truncated property value")
+                
                 prop_value = tokens[i:i + prop_len]
                 i += prop_len
                 if prop_len % 4:
-                    i += 4 - (prop_len % 4)
+                    i += 4 - (prop_len % 4)  # Align to 4 bytes
+                
                 prop_name = get_string(nameoff)
+                if not stack:
+                    raise DTBFormatError("Property found outside of node")
                 if stack:
                     stack[-1].properties[prop_name] = FDTProperty(name=prop_name, value=prop_value)
+                    
             elif token == FDT_NOP:
                 continue
+                
             elif token == FDT_END:
+                found_end = True
                 break
+                
             else:
                 raise DTBFormatError(f"Unknown token 0x{token:08x} at offset {i - 4}")
+        
+        if not found_end:
+            raise DTBFormatError("Missing FDT_END token")
+        if stack:
+            raise DTBFormatError(f"Unclosed nodes at end of DTB ({len(stack)} nodes still open)")
 
         if root is None:
             raise DTBFormatError("No root node found")
@@ -272,8 +337,10 @@ class FDT:
         # Check if it's a DTS file (text format)
         suffix = path.suffix.lower()
         if suffix == ".dts":
-            # Compile DTS to DTB
-            dtb_data = cls.compile(path)
+            # Compile DTS to DTB using DTC wrapper
+            if not DTC.available():
+                raise DTCError("dtc is required to compile DTS files")
+            dtb_data = DTC.compile(path)
             return cls.parse(dtb_data)
         elif suffix == ".dtbo":
             # DTBO files are also binary DTB format
