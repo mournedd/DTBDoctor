@@ -44,3 +44,13 @@ Repository = "https://github.com/mournedd/DTBDoctor"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["dtb_doctor*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "unit: fast deterministic tests that do not require external data",
+    "integration: tests that require OpenDTBVault to be synced",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]

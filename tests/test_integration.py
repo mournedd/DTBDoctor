@@ -1,4 +1,8 @@
-"""Integration tests using real vault data."""
+"""Integration tests using real vault data.
+
+These tests require OpenDTBVault to be synced locally. They are skipped
+automatically if the vault cache is not present.
+"""
 from pathlib import Path
 
 import pytest
@@ -12,28 +16,53 @@ from dtb_doctor.identify import identify_file
 from dtb_doctor.vault import sync
 
 VAULT = Path.home() / ".cache" / "dtb-doctor" / "opendtbvault"
+HAS_VAULT = VAULT.exists() and any(VAULT.rglob("*.dtb"))
+
+
+@pytest.fixture(scope="module")
+def vault_db():
+    if not HAS_VAULT:
+        pytest.skip("OpenDTBVault not synced (run 'dtb-doctor sync --force')")
+    db = Database()
+    return db
 
 
 class TestIdentify:
-    def test_exact_match(self):
-        db = Database()
-        if not VAULT.exists():
-            sync(db=db)
+    def test_exact_match(self, vault_db):
         dtbs = list(VAULT.rglob("*.dtb"))
         assert dtbs
-        results = identify_file(dtbs[0], db=db)
+        results = identify_file(dtbs[0], db=vault_db)
         assert any(r.exact for r in results)
 
-    def test_scores_sorted(self):
-        db = Database()
+    def test_scores_sorted(self, vault_db):
         dtbs = list(VAULT.rglob("*.dtb"))
-        results = identify_file(dtbs[0], db=db)
+        results = identify_file(dtbs[0], db=vault_db)
         scores = [r.score for r in results]
         assert scores == sorted(scores, reverse=True)
+
+    def test_unknown_file_hash_mismatch(self, vault_db):
+        # A freshly built minimal DTB should not have an exact match
+        import tempfile
+        from dtb_doctor.dtb import DTC
+        dts = '/dts-v1/;\n/ { model = "UniqueXYZ123"; compatible = "unique,xyz123"; };\n'
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".dts", delete=False) as f:
+            f.write(dts)
+            dts_path = Path(f.name)
+        try:
+            dtb_path = Path(dts_path).with_suffix(".dtb")
+            data = DTC.compile(dts_path)
+            dtb_path.write_bytes(data)
+            results = identify_file(dtb_path, db=vault_db)
+            assert not any(r.exact for r in results)
+        finally:
+            dts_path.unlink(missing_ok=True)
+            dtb_path.unlink(missing_ok=True)
 
 
 class TestCompare:
     def test_compare_same_file(self):
+        if not HAS_VAULT:
+            pytest.skip("Vault not present")
         dtbs = list(VAULT.rglob("*.dtb"))
         result = compare_dtb_files(str(dtbs[0]), str(dtbs[0]))
         assert len(result.changed_properties) == 0
@@ -41,15 +70,19 @@ class TestCompare:
         assert len(result.removed_nodes) == 0
 
     def test_compare_different_files(self):
+        if not HAS_VAULT:
+            pytest.skip("Vault not present")
         dtbs = list(VAULT.rglob("*.dtb"))
         assert len(dtbs) >= 2
         result = compare_dtb_files(str(dtbs[0]), str(dtbs[1]))
-        # Some differences expected
+        # Some differences expected between different devices
         assert len(result.changed_properties) >= 0
 
 
 class TestDiagnose:
     def test_diagnose_runs(self):
+        if not HAS_VAULT:
+            pytest.skip("Vault not present")
         dtbs = list(VAULT.rglob("*.dtb"))
         fdt = FDT.from_file(dtbs[0])
         engine = DiagnosticEngine(fdt)
@@ -60,6 +93,8 @@ class TestDiagnose:
             assert f.category in ("audio", "display", "usb", "controls", "power", "storage", "wireless", "cpu/thermal", "other")
 
     def test_diagnose_with_reference(self):
+        if not HAS_VAULT:
+            pytest.skip("Vault not present")
         dtbs = list(VAULT.rglob("*.dtb"))
         assert len(dtbs) >= 2
         fdt = FDT.from_file(dtbs[0])
@@ -71,9 +106,37 @@ class TestDiagnose:
 
 class TestFeatures:
     def test_extract_features(self):
+        if not HAS_VAULT:
+            pytest.skip("Vault not present")
         dtbs = list(VAULT.rglob("*.dtb"))
         fdt = FDT.from_file(dtbs[0])
         feats = extract_features(fdt)
         assert "compatible" in feats
         assert "node_count" in feats
         assert feats["node_count"] > 0
+
+
+class TestSync:
+    def test_sync_idempotent(self):
+        if not HAS_VAULT:
+            pytest.skip("Vault not present")
+        db = Database()
+        state_before = db.get_sync_state()
+        # Sync again should not crash; commit hash should match or update
+        sync(db=db)
+        state_after = db.get_sync_state()
+        assert "commit_hash" in state_after
+
+
+class TestDatabase:
+    def test_search_by_sha256(self, vault_db):
+        files = list(VAULT.rglob("*.dtb"))
+        assert files
+        from dtb_doctor.vault import file_sha256
+        h = file_sha256(files[0])
+        rows = vault_db.search_by_sha256(h)
+        assert len(rows) >= 1
+
+    def test_search_by_soc_present(self, vault_db):
+        rows = vault_db.search_by_soc("rk3326")
+        assert len(rows) > 0

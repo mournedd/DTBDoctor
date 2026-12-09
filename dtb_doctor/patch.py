@@ -41,6 +41,7 @@ def validate_compiled_dtb(original_path: Path, patched_dtb_bytes: bytes) -> dict
         tmp.write(patched_dtb_bytes)
         tmp_path = Path(tmp.name)
 
+    dts_path: Optional[Path] = None
     try:
         # Decompile patched
         patched_dts = DTC.decompile(tmp_path)
@@ -61,7 +62,7 @@ def validate_compiled_dtb(original_path: Path, patched_dtb_bytes: bytes) -> dict
         result["warnings"].append(f"Decompile/recompile error: {e}")
     finally:
         tmp_path.unlink(missing_ok=True)
-        if "dts_path" in dir():
+        if dts_path is not None:
             dts_path.unlink(missing_ok=True)
 
     return result

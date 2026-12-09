@@ -181,7 +181,7 @@ async def api_diagnose(file: UploadFile = File(...), symptom: str = Form("")):
 @app.post("/api/sync")
 async def api_sync():
     try:
-        vault_path = vault_sync(db=DB)
+        vault_path = vault_sync(db=_db())
         return {"status": "ok", "vault_path": str(vault_path)}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

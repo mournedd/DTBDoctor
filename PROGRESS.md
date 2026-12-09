@@ -111,17 +111,33 @@
 - docs/security.md: removed to avoid duplication with root SECURITY.md
 - CLI fix: --json flag works on all subparsers
 
-## Current Stage: Release Ready ✅
+## Production Readiness Sprint — In Progress
 
-### Verified
-- 14/14 tests pass
-- CLI commands: identify, inspect, compare, diagnose, validate, sync all work
-- Web server starts and serves frontend + API endpoints
-- JSON output consistent across CLI and API
-- pyproject.toml valid and points to correct repo URL
-- Installation instructions updated for PEP 668 (venv recommended)
+### CI Failures Identified
+- `test_phandle_resolution`, `test_decompile_compile_roundtrip`, `test_validate` fail because `~/.cache/dtb-doctor/opendtbvault` is not present in CI before pytest runs.
+- Integration tests are mixed with unit tests; CI runs `pytest` before `dtb-doctor sync`.
 
-### Ready to push
-All files are staged and committed in ~/dtb-doctor/.
-No remote changes made — authorisation required to push to GitHub.
+### Fix Plan
+1. Rewrite `test_dtb.py` to use only inline/minimal DTBs — no vault dependency.
+2. Separate unit tests (no external deps) from integration tests (need vault).
+3. Update CI workflow: install deps → sync vault → run all tests → smoke tests.
+4. Add pytest markers: `@pytest.mark.unit` and `@pytest.mark.integration`.
+5. Audit entire codebase: security, packaging, API deprecations, edge cases.
+6. Add regression tests for malformed input, patch validation, database sync.
+7. Update pyproject.toml with proper package data inclusion.
+8. Fix any additional issues discovered during testing.
+9. Commit and push; monitor CI; iterate until all checks green.
+
+### Fixes Applied
+1. **test_dtb.py** — Rewritten to use inline DTB fixtures via dtc. No vault dependency. 15 unit tests covering parser, phandle resolution, alias resolution, property types, DTC roundtrip, compile/decompile, validation, and error propagation.
+2. **test_integration.py** — Separated from unit tests. Skipped gracefully when vault not present. Added unknown file hash mismatch test, sync idempotency test, database search tests.
+3. **CI workflow** — Syncs vault BEFORE pytest. Runs unit tests separately from integration tests. Matrix across Python 3.10–3.13.
+4. **api.py** — Fixed `DB` undefined reference in `/api/sync` endpoint. Thread-safe per-request database handles.
+5. **patch.py** — Fixed fragile `if "dts_path" in dir()` pattern to explicit `Optional[Path]` variable.
+6. **pyproject.toml** — Added pytest markers and filterwarnings config.
+
+### Current Status
+- All 26 tests pass locally.
+- Ready to commit and push to trigger CI.
+- Monitoring CI until all checks green.
 
