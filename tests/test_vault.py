@@ -98,3 +98,90 @@ class TestFileSHA256:
             assert len(hash1) == 64  # SHA256 hex length
         finally:
             file_path.unlink(missing_ok=True)
+
+
+class TestTransactionalSync:
+    """Test transactional database synchronization."""
+    
+    def test_transactional_import_rollback_on_failure(self):
+        """Failed transactional import should preserve previous records."""
+        db = Database()
+        
+        # First, add some test data
+        db.conn.execute("INSERT OR REPLACE INTO consoles (folder, aliases) VALUES ('test_console', 'test')")
+        db.conn.commit()
+        
+        # Verify data exists
+        cursor = db.conn.execute("SELECT COUNT(*) FROM consoles WHERE folder = 'test_console'")
+        count_before = cursor.fetchone()[0]
+        assert count_before > 0
+        
+        # Try to sync with invalid TSV path (should fail and rollback)
+        try:
+            db.sync_transactional(
+                Path("/nonexistent/index.tsv"),
+                Path("/nonexistent/consoles.tsv"),
+                Path("/nonexistent/panels.tsv"),
+                Path("/nonexistent/SHA256SUMS"),
+                "test_commit",
+                "/test/vault"
+            )
+            assert False, "Expected exception for missing files"
+        except RuntimeError:
+            pass  # Expected
+        
+        # Verify previous data is preserved (transaction rolled back)
+        cursor = db.conn.execute("SELECT COUNT(*) FROM consoles WHERE folder = 'test_console'")
+        count_after = cursor.fetchone()[0]
+        assert count_after == count_before, "Transaction did not rollback properly"
+    
+    def test_successful_transactional_import(self):
+        """Successful transactional import should commit all changes."""
+        import tempfile
+        import csv
+        
+        db = Database()
+        
+        # Create temporary TSV files
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmpdir = Path(tmpdir)
+            
+            # Create index.tsv
+            index_path = tmpdir / "index.tsv"
+            with open(index_path, "w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=["path", "source_group", "console", "os", "console_label", "label_as_shared", "file_type", "bytes", "sha256", "root_compatible", "soc", "panel_init", "joypad_compatible"], delimiter="\t")
+                writer.writeheader()
+                writer.writerow({"path": "test.dtb", "source_group": "test", "console": "test", "os": "linux", "console_label": "", "label_as_shared": "", "file_type": "dtb", "bytes": "100", "sha256": "abc123", "root_compatible": "test,device", "soc": "", "panel_init": "", "joypad_compatible": ""})
+            
+            # Create consoles.tsv
+            consoles_path = tmpdir / "consoles.tsv"
+            with open(consoles_path, "w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=["folder", "aliases", "board_marking", "panel_init", "resolution", "pmic", "os_folders", "andr36oid_profile"], delimiter="\t")
+                writer.writeheader()
+                writer.writerow({"folder": "test_console", "aliases": "", "board_marking": "", "panel_init": "", "resolution": "", "pmic": "", "os_folders": "", "andr36oid_profile": ""})
+            
+            # Create panels.tsv
+            panels_path = tmpdir / "panels.tsv"
+            with open(panels_path, "w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=["panel_init", "init_len", "resolution", "panel_compatible", "files", "consoles", "andr36oid_profile"], delimiter="\t")
+                writer.writeheader()
+                writer.writerow({"panel_init": "test", "init_len": "100", "resolution": "", "panel_compatible": "", "files": "1", "consoles": "", "andr36oid_profile": ""})
+            
+            # Create SHA256SUMS
+            sha_path = tmpdir / "SHA256SUMS"
+            sha_path.write_text("abc123  test.dtb\n")
+            
+            # Perform transactional sync
+            db.sync_transactional(
+                index_path,
+                consoles_path,
+                panels_path,
+                sha_path,
+                "test_commit",
+                str(tmpdir)
+            )
+            
+            # Verify data was committed
+            cursor = db.conn.execute("SELECT COUNT(*) FROM consoles WHERE folder = 'test_console'")
+            count = cursor.fetchone()[0]
+            assert count > 0, "Transactional import did not commit data"

@@ -171,16 +171,95 @@ class TestPhandleNormalization:
         assert len(phandle_changes) == 0
     
     def test_renumbered_phandles_preserved(self):
-        """Should detect when phandle references point to different targets."""
-        # Use existing test DTB with phandles - just verify the test framework works
-        dtb_a, dtb_b = make_dtb_with_phandles()
+        """Renumbering phandle IDs without changing targets should NOT be detected as a change."""
+        # Both DTBs have same structure, just different phandle numbers
+        # node_a has phandle 1 in dtb_a, phandle 2 in dtb_b
+        # node_b references node_a in both cases
+        dts_a = "/dts-v1/;\n/ {\n    node_a: node_a {\n        phandle = <1>;\n        compatible = \"a\";\n    };\n    node_b: node_b {\n        phandle = <2>;\n        compatible = \"b\";\n        sound-dai-phandle = <&node_a>;\n    };\n};\n"
+        dts_b = "/dts-v1/;\n/ {\n    node_a: node_a {\n        phandle = <2>;\n        compatible = \"a\";\n    };\n    node_b: node_b {\n        phandle = <3>;\n        compatible = \"b\";\n        sound-dai-phandle = <&node_a>;\n    };\n};\n"
+        
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".dts", delete=False) as f:
+            f.write(dts_a)
+            f.flush()
+            dtb_a = DTC.compile(Path(f.name))
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".dts", delete=False) as f:
+            f.write(dts_b)
+            f.flush()
+            dtb_b = DTC.compile(Path(f.name))
+        
         fdt_a = FDT.parse(dtb_a)
         fdt_b = FDT.parse(dtb_b)
         result = compare_fdt(fdt_a, fdt_b)
         
-        # Phandle properties should be normalized (no changes)
+        # Should NOT detect changes in phandle properties since targets are the same
         phandle_changes = [p for p in result.changed_properties if "phandle" in p.prop_name or "supply" in p.prop_name]
-        assert len(phandle_changes) == 0, f"Unexpected phandle changes: {phandle_changes}"
+        assert len(phandle_changes) == 0, f"False positive: phandle renumbering detected as change: {phandle_changes}"
+    
+    def test_changed_reference_targets_detected(self):
+        """Identical phandle numbers referencing different nodes SHOULD be detected."""
+        # dtb_a: node_b references node_a (phandle 1)
+        # dtb_b: node_b references node_c (phandle 1) - same number, different target!
+        dts_a = "/dts-v1/;\n/ {\n    node_a: node_a {\n        phandle = <1>;\n        compatible = \"a\";\n    };\n    node_b: node_b {\n        phandle = <2>;\n        compatible = \"b\";\n        sound-dai-phandle = <&node_a>;\n    };\n};\n"
+        dts_b = "/dts-v1/;\n/ {\n    node_c: node_c {\n        phandle = <1>;\n        compatible = \"c\";\n    };\n    node_b: node_b {\n        phandle = <2>;\n        compatible = \"b\";\n        sound-dai-phandle = <&node_c>;\n    };\n};\n"
+        
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".dts", delete=False) as f:
+            f.write(dts_a)
+            f.flush()
+            dtb_a = DTC.compile(Path(f.name))
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".dts", delete=False) as f:
+            f.write(dts_b)
+            f.flush()
+            dtb_b = DTC.compile(Path(f.name))
+        
+        fdt_a = FDT.parse(dtb_a)
+        fdt_b = FDT.parse(dtb_b)
+        result = compare_fdt(fdt_a, fdt_b)
+        
+        # SHOULD detect the change since reference target changed
+        phandle_changes = [p for p in result.changed_properties if "phandle" in p.prop_name or "supply" in p.prop_name]
+        assert len(phandle_changes) > 0, "Failed to detect changed phandle reference target"
+    
+    def test_gpio_pin_change_detected(self):
+        """Changing GPIO pin number should be detected."""
+        dts_a = "/dts-v1/;\n/ {\n    gpio_ctrl: gpio_ctrl {\n        phandle = <1>;\n        compatible = \"gpio\";\n        #gpio-cells = <2>;\n    };\n    dev {\n        gpios = <&gpio_ctrl 5 0>;\n    };\n};\n"
+        dts_b = "/dts-v1/;\n/ {\n    gpio_ctrl: gpio_ctrl {\n        phandle = <1>;\n        compatible = \"gpio\";\n        #gpio-cells = <2>;\n    };\n    dev {\n        gpios = <&gpio_ctrl 6 0>;\n    };\n};\n"
+        
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".dts", delete=False) as f:
+            f.write(dts_a)
+            f.flush()
+            dtb_a = DTC.compile(Path(f.name))
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".dts", delete=False) as f:
+            f.write(dts_b)
+            f.flush()
+            dtb_b = DTC.compile(Path(f.name))
+        
+        fdt_a = FDT.parse(dtb_a)
+        fdt_b = FDT.parse(dtb_b)
+        result = compare_fdt(fdt_a, fdt_b)
+        
+        gpio_changes = [p for p in result.changed_properties if p.prop_name == "gpios"]
+        assert len(gpio_changes) > 0, "Failed to detect GPIO pin change"
+    
+    def test_gpio_flags_change_detected(self):
+        """Changing GPIO flags should be detected."""
+        dts_a = "/dts-v1/;\n/ {\n    gpio_ctrl: gpio_ctrl {\n        phandle = <1>;\n        compatible = \"gpio\";\n        #gpio-cells = <2>;\n    };\n    dev {\n        gpios = <&gpio_ctrl 5 0>;\n    };\n};\n"
+        dts_b = "/dts-v1/;\n/ {\n    gpio_ctrl: gpio_ctrl {\n        phandle = <1>;\n        compatible = \"gpio\";\n        #gpio-cells = <2>;\n    };\n    dev {\n        gpios = <&gpio_ctrl 5 1>;\n    };\n};\n"
+        
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".dts", delete=False) as f:
+            f.write(dts_a)
+            f.flush()
+            dtb_a = DTC.compile(Path(f.name))
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".dts", delete=False) as f:
+            f.write(dts_b)
+            f.flush()
+            dtb_b = DTC.compile(Path(f.name))
+        
+        fdt_a = FDT.parse(dtb_a)
+        fdt_b = FDT.parse(dtb_b)
+        result = compare_fdt(fdt_a, fdt_b)
+        
+        gpio_changes = [p for p in result.changed_properties if p.prop_name == "gpios"]
+        assert len(gpio_changes) > 0, "Failed to detect GPIO flags change"
 
 
 class TestBinaryProperties:

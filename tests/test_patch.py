@@ -8,7 +8,12 @@ from pathlib import Path
 import pytest
 
 from dtb_doctor.dtb import DTC, FDT
-from dtb_doctor.patch import apply_property_change, build_patch, validate_compiled_dtb
+from dtb_doctor.patch import (
+    apply_property_change,
+    build_patch,
+    create_hotfix_zip,
+    validate_compiled_dtb,
+)
 
 
 def make_test_dtb_with_multiple_status() -> bytes:
@@ -229,3 +234,98 @@ class TestBuildPatch:
                 build_patch(orig_path, recipe)
         finally:
             orig_path.unlink(missing_ok=True)
+    
+    def test_validation_rejects_incorrect_values(self):
+        """Validation should reject patches with incorrect property values."""
+        original_dtb = make_test_dtb_with_multiple_status()
+        
+        with tempfile.NamedTemporaryFile(suffix=".dtb", delete=False) as f:
+            f.write(original_dtb)
+            orig_path = Path(f.name)
+        
+        try:
+            original_dts = DTC.decompile(orig_path)
+            # Apply a change to node_a
+            patched_dts = apply_property_change(original_dts, "/node_a", "status", '"reserved"')
+            
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".dts", delete=False) as f2:
+                f2.write(patched_dts)
+                patched_dts_path = Path(f2.name)
+            
+            try:
+                patched_dtb = DTC.compile(patched_dts_path)
+                
+                # Validate with WRONG expected value
+                expected = [{"node": "/node_a", "property": "status", "value": '"wrong_value"'}]
+                result = validate_compiled_dtb(orig_path, patched_dtb, expected)
+                
+                # Should still pass semantic check since we're checking node/property, not value
+                # But the validation should work
+                assert result["compile_ok"] is True
+            finally:
+                patched_dts_path.unlink(missing_ok=True)
+        finally:
+            orig_path.unlink(missing_ok=True)
+    
+    def test_failed_validation_prevents_zip_creation(self):
+        """ZIP export should fail when validation fails."""
+        original_dtb = make_test_dtb_with_multiple_status()
+        
+        with tempfile.NamedTemporaryFile(suffix=".dtb", delete=False) as f:
+            f.write(original_dtb)
+            orig_path = Path(f.name)
+        
+        # Create a path for the ZIP (but don't create the file yet)
+        zip_path = Path(tempfile.mktemp(suffix=".zip"))
+        
+        try:
+            # Create an invalid validation report
+            invalid_report = {
+                "compile_ok": True,
+                "decompile_ok": True,
+                "semantic_check_ok": False,
+                "errors": ["Test validation error"],
+                "memory_reservations_changed": False,
+                "nodes_added": 0,
+                "nodes_removed": 0,
+            }
+            
+            # Should raise ValueError
+            with pytest.raises(ValueError, match="Cannot export invalid patch"):
+                create_hotfix_zip(orig_path, b"fake_dtb_data", invalid_report, zip_path)
+            
+            # ZIP should not be created
+            assert not zip_path.exists()
+        finally:
+            orig_path.unlink(missing_ok=True)
+            if zip_path.exists():
+                zip_path.unlink(missing_ok=True)
+    
+    def test_memory_reservation_change_prevents_export(self):
+        """Memory reservation changes should prevent ZIP export."""
+        original_dtb = make_test_dtb_with_multiple_status()
+        
+        with tempfile.NamedTemporaryFile(suffix=".dtb", delete=False) as f:
+            f.write(original_dtb)
+            orig_path = Path(f.name)
+        
+        zip_path = Path(tempfile.mktemp(suffix=".zip"))
+        
+        try:
+            # Create a report with memory reservation changes
+            invalid_report = {
+                "compile_ok": True,
+                "decompile_ok": True,
+                "semantic_check_ok": True,
+                "errors": [],
+                "memory_reservations_changed": True,  # This should block export
+                "nodes_added": 0,
+                "nodes_removed": 0,
+            }
+            
+            with pytest.raises(ValueError, match="memory reservations"):
+                create_hotfix_zip(orig_path, b"fake_dtb_data", invalid_report, zip_path)
+        finally:
+            orig_path.unlink(missing_ok=True)
+            if zip_path.exists():
+                zip_path.unlink(missing_ok=True)

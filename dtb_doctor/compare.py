@@ -111,12 +111,31 @@ def _is_phandle_property(prop_name: str) -> bool:
     return False
 
 
-def _normalize_phandle_value(prop: FDTProperty, phandle_map_a: dict[int, FDTNode], phandle_map_b: dict[int, FDTNode]) -> Any:
+def _get_gpio_cells(fdt: FDT, phandle_val: int) -> int:
+    """Get #gpio-cells value for a GPIO controller.
+    
+    Returns the number of argument cells following the phandle.
+    Default is 2 if not specified.
+    """
+    node = fdt.resolve_phandles().get(phandle_val)
+    if node:
+        cells = node.get_u32("#gpio-cells")
+        if cells is not None:
+            return cells
+    return 2  # Default
+
+
+def _normalize_phandle_value(prop: FDTProperty, phandle_map: dict[int, FDTNode], fdt: Optional[FDT] = None) -> Any:
     """Normalize phandle references to node paths for comparison.
     
     Uses binding-defined argument counts to identify phandle cells.
     Only normalizes properties known to contain phandle references.
     Preserves ordinary numeric values and raw binary data.
+    
+    Args:
+        prop: The property to normalize
+        phandle_map: Phandle lookup for the DTB this property came from
+        fdt: The FDT for reading #gpio-cells (optional)
     """
     # Only normalize known phandle-containing properties
     if not _is_phandle_property(prop.name):
@@ -135,32 +154,38 @@ def _normalize_phandle_value(prop: FDTProperty, phandle_map_a: dict[int, FDTNode
     normalized = []
     
     if prop.name in ("gpios", "gpio"):
-        # GPIO properties: <&phandle pin flags> - phandle is first cell
-        # Process in groups based on #gpio-cells (typically 2)
+        # GPIO properties: <&phandle pin [flags]> - preserve all cells
+        # Get cell count from referenced controller
         i = 0
         while i < len(u32s):
             phandle_val = u32s[i]
-            if phandle_val in phandle_map_a or phandle_val in phandle_map_b:
-                node = phandle_map_a.get(phandle_val) or phandle_map_b.get(phandle_val)
-                if node:
-                    normalized.append(f"<phandle:{node.path()}>")
-                else:
-                    normalized.append(phandle_val)
+            # Look up in the provided phandle map
+            node = phandle_map.get(phandle_val)
+            
+            if node:
+                # This is a phandle reference
+                # Get cell count from the controller
+                gpio_cells = _get_gpio_cells(fdt, phandle_val) if fdt else 2
+                # Preserve phandle as normalized path + all argument cells
+                normalized.append(f"<phandle:{node.path()}>")
+                # Add the argument cells (pin number, flags, etc.)
+                for j in range(1, gpio_cells + 1):
+                    if i + j < len(u32s):
+                        normalized.append(u32s[i + j])
+                i += 1 + gpio_cells
             else:
+                # Not a phandle reference - keep as numeric value
                 normalized.append(phandle_val)
-            # Skip phandle + cells (assume 2 cells after phandle for GPIOs)
-            i += 3
+                i += 1
         return normalized
     
-    # For other phandle properties, treat all cells as potential phandles
+    # For other phandle properties, normalize phandle IDs to paths
     for u32 in u32s:
-        if u32 in phandle_map_a or u32 in phandle_map_b:
-            # This is a phandle reference - normalize to node path
-            node = phandle_map_a.get(u32) or phandle_map_b.get(u32)
-            if node:
-                normalized.append(f"<phandle:{node.path()}>")
-            else:
-                normalized.append(u32)
+        node = phandle_map.get(u32)
+        
+        if node:
+            # This is a phandle reference - normalize to path
+            normalized.append(f"<phandle:{node.path()}>")
         else:
             # Not a phandle reference - keep as numeric value
             normalized.append(u32)
@@ -232,17 +257,19 @@ def compare_fdt(a: FDT, b: FDT) -> ComparisonResult:
                 ))
             else:
                 # Both exist - compare raw bytes first, then normalize phandles for display
+                # Skip the 'phandle' property itself - it's just a node identifier, not content
+                if pname == "phandle":
+                    continue
+                
                 raw_a = _prop_value_repr(prop_a, compare_raw=True)
                 raw_b = _prop_value_repr(prop_b, compare_raw=True)
                 
-                # If raw bytes differ, check if it's just phandle renumbering
-                if raw_a != raw_b:
-                    # Try phandle normalization for display
-                    norm_a = _normalize_phandle_value(prop_a, phandles_a, phandles_b)
-                    norm_b = _normalize_phandle_value(prop_b, phandles_a, phandles_b)
+                # For phandle-containing properties, always compare normalized values
+                # This detects when the same phandle number points to different nodes
+                if _is_phandle_property(pname):
+                    norm_a = _normalize_phandle_value(prop_a, phandles_a, fdt=a)
+                    norm_b = _normalize_phandle_value(prop_b, phandles_b, fdt=b)
                     
-                    # Only consider equal if normalized values match
-                    # Raw bytes are stored for verification
                     if norm_a != norm_b:
                         result.changed_properties.append(PropertyDiff(
                             node_path=path,
@@ -251,6 +278,15 @@ def compare_fdt(a: FDT, b: FDT) -> ComparisonResult:
                             new_val=raw_b,
                             diff_type="changed",
                         ))
+                elif raw_a != raw_b:
+                    # For non-phandle properties, just compare raw bytes
+                    result.changed_properties.append(PropertyDiff(
+                        node_path=path,
+                        prop_name=pname,
+                        old_val=raw_a,
+                        new_val=raw_b,
+                        diff_type="changed",
+                    ))
 
     result.subsystem_summary = _summarize(result)
     return result

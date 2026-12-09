@@ -179,11 +179,11 @@ def _patch(args):
         sys.exit(0)
     
     out = Path(args.out) if args.out else Path("hotfix.zip")
-    create_hotfix_zip(Path(args.file), result["patched_dtb"], result["validation"], out, require_valid=True)
+    create_hotfix_zip(Path(args.file), result["patched_dtb"], result["validation"], out)
     print(f"\nHotfix written to {out}")
     if result.get("diff_text"):
         print("\nDTS diff:")
-        print(result["diff_text"]))
+        print(result["diff_text"])
 
 
 def _validate(args):

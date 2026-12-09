@@ -118,21 +118,29 @@ def validate_compiled_dtb(original_path: Path, patched_dtb_bytes: bytes, expecte
     return result
 
 
-def create_hotfix_zip(original_path: Path, patched_dtb_bytes: bytes, report: dict[str, Any], out_path: Path, require_valid: bool = True):
+def create_hotfix_zip(original_path: Path, patched_dtb_bytes: bytes, report: dict[str, Any], out_path: Path):
     """Create hotfix ZIP package.
+    
+    Enforces ALL validation stages. Does not allow bypassing validation.
     
     Args:
         original_path: Path to original DTB file
         patched_dtb_bytes: Patched DTB binary data
         report: Validation report from validate_compiled_dtb()
         out_path: Output ZIP file path
-        require_valid: If True, raise ValueError if validation fails (default: True)
     """
-    # Enforce validation before export
-    if require_valid:
-        if not report.get("compile_ok") or not report.get("semantic_check_ok"):
-            errors = report.get("errors", [])
-            raise ValueError(f"Cannot export invalid patch: {', '.join(errors) if errors else 'validation failed'}")
+    # Enforce ALL validation stages - no bypass allowed
+    if not report.get("compile_ok"):
+        raise ValueError("Cannot export: compilation failed")
+    if not report.get("decompile_ok"):
+        raise ValueError("Cannot export: decompile verification failed")
+    if not report.get("semantic_check_ok"):
+        errors = report.get("errors", ["semantic validation failed"])
+        raise ValueError(f"Cannot export invalid patch: {', '.join(errors)}")
+    if report.get("memory_reservations_changed"):
+        raise ValueError("Cannot export: memory reservations changed")
+    if report.get("nodes_added", 0) > 0 or report.get("nodes_removed", 0) > 0:
+        raise ValueError("Cannot export: unexpected node changes")
     
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("patched.dtb", patched_dtb_bytes)

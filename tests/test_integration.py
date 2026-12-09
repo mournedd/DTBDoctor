@@ -18,10 +18,22 @@ from dtb_doctor.vault import sync
 VAULT = Path.home() / ".cache" / "dtb-doctor" / "opendtbvault"
 HAS_VAULT = VAULT.exists() and any(VAULT.rglob("*.dtb"))
 
+# Also check if database is synced
+def _db_has_data():
+    try:
+        db = Database()
+        cursor = db.conn.execute("SELECT COUNT(*) FROM files")
+        count = cursor.fetchone()[0]
+        return count > 10  # Should have many files if synced
+    except Exception:
+        return False
+
+HAS_SYNCED_DB = _db_has_data()
+
 
 @pytest.fixture(scope="module")
 def vault_db():
-    if not HAS_VAULT:
+    if not HAS_VAULT or not HAS_SYNCED_DB:
         pytest.skip("OpenDTBVault not synced (run 'dtb-doctor sync --force')")
     db = Database()
     return db
