@@ -185,7 +185,7 @@ CATEGORY_PATTERNS = [
 ]
 FAILURE = re.compile(r"\b(?:fail(?:ed|ure|ing|s)?|errors?|timed?[\s-]*out|timeout|unable|cannot|can't|invalid|denied|not found|not responding|not supported|missing|mismatch|disconnect(?:ed|ion)|overcurrent|over-current|undervoltage|overheat\w*)\b", re.I)
 CRITICAL = re.compile(r"\b(?:kernel panic|Oops:|BUG:|fatal exception|watchdog bite|thermal shutdown)\b", re.I)
-DEFERRED = re.compile(r"probe deferr|deferred probe|(?:error|err|failed|ret|returned|code|probe)[^;\n]{0,35}\b-517\b|EPROBE_DEFER", re.I)
+DEFERRED = re.compile(r"probe deferr|deferred probe|(?:error|err|failed|ret|returned|code|probe)[^;\n]{0,35}(?<!\d)-517\b|EPROBE_DEFER", re.I)
 LOGCAT_LINE = re.compile(r"^(?:(?:\d{4}-)?\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+\d+\s+\d+\s+|(?:\d+\s+\d+\s+)?)([VDIWEFAS])\s+([^:]+):\s*(.*)$")
 LOGCAT_BRIEF = re.compile(r"^([VDIWEFAS])/([^(:]+)(?:\(\s*\d+\))?\s*:\s*(.*)$")
 KERNEL_LEVEL = re.compile(r"^<([0-7])>")
