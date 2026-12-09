@@ -133,10 +133,10 @@ class TestFDT:
 
 
 class TestPanelFingerprinting:
-    """Test that panel init fingerprinting is deterministic."""
+    """Test that panel init fingerprinting is deterministic and matches OpenDTBVault."""
     
     def test_panel_init_deterministic(self):
-        """Panel init hash should be deterministic (SHA256, not Python hash())."""
+        """Panel init hash should be deterministic (MD5, not Python hash())."""
         # Create a mock node with init-sequence property
         from dtb_doctor.dtb import FDTNode, FDTProperty
         
@@ -153,7 +153,7 @@ class TestPanelFingerprinting:
         # Verify format matches OpenDTBVault: len{bytes}:{12 hex chars}
         assert fp1.startswith("len8:")
         assert len(fp1) == len("len8:") + 12  # 12 hex chars to match upstream
-        
+    
     def test_panel_init_different_data_different_hash(self):
         """Different init sequences should produce different fingerprints."""
         from dtb_doctor.dtb import FDTNode, FDTProperty
@@ -168,6 +168,25 @@ class TestPanelFingerprinting:
         fp2 = extract_panel_init(node2)
         
         assert fp1 != fp2
+    
+    def test_panel_init_matches_vault_format(self):
+        """Panel fingerprint should match OpenDTBVault MD5 format."""
+        import hashlib
+        from dtb_doctor.dtb import FDTNode, FDTProperty
+        
+        # Test data
+        test_data = b'\x01\x02\x03\x04\x05\x06\x07\x08'
+        
+        # Compute expected MD5 fingerprint
+        expected_hash = hashlib.md5(test_data).hexdigest()[:12]
+        expected_fp = f"len8:{expected_hash}"
+        
+        # Create node and extract fingerprint
+        node = FDTNode(name="panel")
+        node.properties["init-sequence"] = FDTProperty(name="init-sequence", value=test_data)
+        actual_fp = extract_panel_init(node)
+        
+        assert actual_fp == expected_fp, f"Expected {expected_fp}, got {actual_fp}"
 
 
 class TestDTC:

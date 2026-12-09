@@ -35,40 +35,44 @@ class ComparisonResult:
     memory_reservation_changed: bool = False
 
 
-def _prop_value_repr(prop: Optional[FDTProperty]) -> Any:
+def _prop_value_repr(prop: Optional[FDTProperty], compare_raw: bool = False) -> Any:
     """Convert property value to comparable representation.
     
-    Tries to detect the actual property type rather than defaulting to strings.
+    By default, compares raw bytes to avoid misinterpretation.
+    For display purposes, can decode to strings/numbers.
+    
+    Args:
+        prop: The property to convert
+        compare_raw: If True, always use raw hex for comparison (default: True)
     """
     if prop is None:
         return None
     
     val = prop.value
     if not val:
-        return []
+        return b''
     
-    # Check if it's a string (null-terminated, printable)
-    if b'\x00' in val or (len(val) > 0 and all(32 <= b < 127 or b in (9, 10, 13) for b in val)):
+    # For comparison, always use raw bytes as hex
+    # This prevents misinterpreting binary data as strings or numbers
+    if compare_raw:
+        return val.hex()
+    
+    # For display, try to decode meaningfully
+    # Check if it's a null-terminated string
+    if b'\x00' in val:
         try:
             return prop.as_strings()
         except Exception:
             pass
     
-    # Check if it's u32 array (length multiple of 4, big-endian)
-    if len(val) % 4 == 0 and len(val) >= 4:
+    # Check if all printable (for short values)
+    if len(val) > 0 and all(32 <= b < 127 or b in (9, 10, 13) for b in val):
         try:
-            return prop.as_u32_list()
+            return prop.as_string()
         except Exception:
             pass
     
-    # Check if it's u64 array
-    if len(val) % 8 == 0 and len(val) >= 8:
-        try:
-            return prop.as_u64_list()
-        except Exception:
-            pass
-    
-    # Default to hex representation for binary data
+    # Default to hex for binary data
     return val.hex()
 
 
@@ -87,6 +91,7 @@ def _is_phandle_property(prop_name: str) -> bool:
     """Check if a property name is known to contain phandle references.
     
     Based on device tree binding conventions.
+    Only properties explicitly known to contain phandles are normalized.
     """
     # Explicit phandle properties
     if prop_name in ("phandle", "linux,phandle"):
@@ -94,11 +99,14 @@ def _is_phandle_property(prop_name: str) -> bool:
     # Properties ending in -phandle (e.g., "sound-dai-phandle")
     if prop_name.endswith("-phandle"):
         return True
-    # Common phandle-containing properties
-    if prop_name in ("gpios", "gpio", "pinctrl-0", "pinctrl-1", "pinctrl-2",
-                     "pinctrl-names", "clocks", "resets", "interrupt-parent",
-                     "phys", "phy", "vmmc-supply", "vqmmc-supply",
-                     "power-domains", "io-domains", "sound-dai"):
+    # Properties ending in -supply (regulator phandles)
+    if prop_name.endswith("-supply"):
+        return True
+    # Specific known phandle properties
+    if prop_name in ("interrupt-parent", "sound-dai"):
+        return True
+    # GPIO properties have specific cell counts - handle separately
+    if prop_name in ("gpios", "gpio"):
         return True
     return False
 
@@ -106,24 +114,45 @@ def _is_phandle_property(prop_name: str) -> bool:
 def _normalize_phandle_value(prop: FDTProperty, phandle_map_a: dict[int, FDTNode], phandle_map_b: dict[int, FDTNode]) -> Any:
     """Normalize phandle references to node paths for comparison.
     
+    Uses binding-defined argument counts to identify phandle cells.
     Only normalizes properties known to contain phandle references.
     Preserves ordinary numeric values and raw binary data.
     """
     # Only normalize known phandle-containing properties
     if not _is_phandle_property(prop.name):
-        return _prop_value_repr(prop)
+        return _prop_value_repr(prop, compare_raw=True)
     
     val = prop.value
     if len(val) % 4 != 0:
-        return _prop_value_repr(prop)
+        return _prop_value_repr(prop, compare_raw=True)
     
     try:
         u32s = prop.as_u32_list()
     except Exception:
-        return _prop_value_repr(prop)
+        return _prop_value_repr(prop, compare_raw=True)
     
-    # Normalize phandle references in this property
+    # Normalize phandle references based on property type
     normalized = []
+    
+    if prop.name in ("gpios", "gpio"):
+        # GPIO properties: <&phandle pin flags> - phandle is first cell
+        # Process in groups based on #gpio-cells (typically 2)
+        i = 0
+        while i < len(u32s):
+            phandle_val = u32s[i]
+            if phandle_val in phandle_map_a or phandle_val in phandle_map_b:
+                node = phandle_map_a.get(phandle_val) or phandle_map_b.get(phandle_val)
+                if node:
+                    normalized.append(f"<phandle:{node.path()}>")
+                else:
+                    normalized.append(phandle_val)
+            else:
+                normalized.append(phandle_val)
+            # Skip phandle + cells (assume 2 cells after phandle for GPIOs)
+            i += 3
+        return normalized
+    
+    # For other phandle properties, treat all cells as potential phandles
     for u32 in u32s:
         if u32 in phandle_map_a or u32 in phandle_map_b:
             # This is a phandle reference - normalize to node path
@@ -190,29 +219,38 @@ def compare_fdt(a: FDT, b: FDT) -> ComparisonResult:
                     node_path=path,
                     prop_name=pname,
                     old_val=None,
-                    new_val=_prop_value_repr(prop_b),
+                    new_val=_prop_value_repr(prop_b, compare_raw=True),
                     diff_type="added",
                 ))
             elif prop_a is not None and prop_b is None:
                 result.changed_properties.append(PropertyDiff(
                     node_path=path,
                     prop_name=pname,
-                    old_val=_prop_value_repr(prop_a),
+                    old_val=_prop_value_repr(prop_a, compare_raw=True),
                     new_val=None,
                     diff_type="removed",
                 ))
             else:
-                # Both exist - compare semantically with phandle normalization
-                val_a = _normalize_phandle_value(prop_a, phandles_a, phandles_b)
-                val_b = _normalize_phandle_value(prop_b, phandles_a, phandles_b)
-                if val_a != val_b:
-                    result.changed_properties.append(PropertyDiff(
-                        node_path=path,
-                        prop_name=pname,
-                        old_val=val_a,
-                        new_val=val_b,
-                        diff_type="changed",
-                    ))
+                # Both exist - compare raw bytes first, then normalize phandles for display
+                raw_a = _prop_value_repr(prop_a, compare_raw=True)
+                raw_b = _prop_value_repr(prop_b, compare_raw=True)
+                
+                # If raw bytes differ, check if it's just phandle renumbering
+                if raw_a != raw_b:
+                    # Try phandle normalization for display
+                    norm_a = _normalize_phandle_value(prop_a, phandles_a, phandles_b)
+                    norm_b = _normalize_phandle_value(prop_b, phandles_a, phandles_b)
+                    
+                    # Only consider equal if normalized values match
+                    # Raw bytes are stored for verification
+                    if norm_a != norm_b:
+                        result.changed_properties.append(PropertyDiff(
+                            node_path=path,
+                            prop_name=pname,
+                            old_val=raw_a,  # Store raw for verification
+                            new_val=raw_b,
+                            diff_type="changed",
+                        ))
 
     result.subsystem_summary = _summarize(result)
     return result

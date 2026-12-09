@@ -153,23 +153,37 @@ def _patch(args):
         errors.append("Semantic validation failed - unexpected property changes detected")
     if validation.get("errors"):
         errors.extend(validation["errors"])
+    if validation.get("memory_reservations_changed"):
+        errors.append("Memory reservations changed - not allowed")
+    if validation.get("nodes_added", 0) > 0:
+        errors.append(f"Unexpected nodes added: {validation['nodes_added']}")
+    if validation.get("nodes_removed", 0) > 0:
+        errors.append(f"Unexpected nodes removed: {validation['nodes_removed']}")
+    
+    print("Validation report:")
+    print(json.dumps(validation, indent=2))
     
     if errors:
-        print("ERROR: Patch validation failed:")
+        print("\nERROR: Patch validation FAILED:")
         for err in errors:
             print(f"  - {err}")
-        print("\nFull validation report:")
-        print(json.dumps(validation, indent=2))
+        print("\nPatch export DISABLED. Fix validation errors before exporting.")
+        print("WARNING: Automatic patch exports are disabled by default until safety tests pass.")
         sys.exit(1)
     
+    # Export disabled by default - user must explicitly request
+    if not getattr(args, 'force_export', False):
+        print("\nPatch validation PASSED.")
+        print("NOTE: Automatic export is disabled by default. Use --force-export to generate hotfix ZIP.")
+        print("WARNING: Patches are experimental. Test on non-critical hardware first.")
+        sys.exit(0)
+    
     out = Path(args.out) if args.out else Path("hotfix.zip")
-    create_hotfix_zip(Path(args.file), result["patched_dtb"], result["validation"], out)
-    print(f"Hotfix written to {out}")
-    print("Validation report:")
-    print(json.dumps(result["validation"], indent=2))
+    create_hotfix_zip(Path(args.file), result["patched_dtb"], result["validation"], out, require_valid=True)
+    print(f"\nHotfix written to {out}")
     if result.get("diff_text"):
         print("\nDTS diff:")
-        print(result["diff_text"])
+        print(result["diff_text"]))
 
 
 def _validate(args):
@@ -237,6 +251,7 @@ def main(argv: list[str] | None = None):
     p_patch.add_argument("file")
     p_patch.add_argument("--recipe", required=True)
     p_patch.add_argument("--out", default="hotfix.zip")
+    p_patch.add_argument("--force-export", action="store_true", help="Export hotfix ZIP if validation passes (disabled by default)")
     p_patch.set_defaults(func=_patch)
 
     p_validate = sub.add_parser("validate", help="Validate DTB")

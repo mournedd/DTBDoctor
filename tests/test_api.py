@@ -107,7 +107,8 @@ class TestSecurityConstants:
         assert MAX_FILE_SIZE <= 100 * 1024 * 1024  # <= 100 MB
     
     def test_allowed_extensions_defined(self):
-        """ALLOWED_EXTENSIONS should include expected types."""
+        """ALLOWED_EXTENSIONS should include expected types (DTS disabled on public API)."""
         assert ".dtb" in ALLOWED_EXTENSIONS
-        assert ".dts" in ALLOWED_EXTENSIONS
         assert ".dtbo" in ALLOWED_EXTENSIONS
+        # DTS disabled on public API for security (requires filesystem isolation)
+        assert ".dts" not in ALLOWED_EXTENSIONS

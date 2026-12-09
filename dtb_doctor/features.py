@@ -11,7 +11,7 @@ def extract_panel_init(node: FDTNode) -> Optional[str]:
     """Extract panel init sequence as a deterministic hashable string.
     
     Matches OpenDTBVault panel fingerprint format: len{bytes}:{12 hex chars}
-    Uses SHA256 truncated to 12 characters for compatibility.
+    Uses MD5 truncated to 12 characters to match upstream vault.
     """
     # Look for init-sequence or panel-init-sequence property
     p = node.properties.get("init-sequence")
@@ -24,8 +24,8 @@ def extract_panel_init(node: FDTNode) -> Optional[str]:
     val = p.value
     if not val:
         return None
-    # Use SHA256 truncated to 12 hex chars to match OpenDTBVault format
-    h = hashlib.sha256(val).hexdigest()[:12]
+    # Use MD5 truncated to 12 hex chars to match OpenDTBVault format
+    h = hashlib.md5(val).hexdigest()[:12]
     return f"len{len(val)}:{h}"
 
 

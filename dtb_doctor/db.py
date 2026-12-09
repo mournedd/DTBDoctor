@@ -154,6 +154,88 @@ class Database:
         self.conn.execute("DELETE FROM features")
         self.conn.commit()
 
+    def sync_transactional(self, index_tsv: Path, consoles_tsv: Path, panels_tsv: Path, sha256sums: Path, commit_hash: str, vault_path: str):
+        """Perform atomic database synchronization using SQLite transactions.
+        
+        All imports happen within a single transaction. On any failure, all changes are rolled back.
+        """
+        import csv
+        
+        cursor = self.conn.cursor()
+        try:
+            # Begin exclusive transaction
+            cursor.execute("BEGIN IMMEDIATE")
+            
+            # Clear all existing data
+            cursor.execute("DELETE FROM files")
+            cursor.execute("DELETE FROM consoles")
+            cursor.execute("DELETE FROM panels")
+            cursor.execute("DELETE FROM sha256sums")
+            cursor.execute("DELETE FROM features")
+            
+            # Import index.tsv
+            with open(index_tsv, "r", encoding="utf-8") as f:
+                reader = csv.DictReader(f, delimiter="\t")
+                rows = list(reader)
+            if rows:
+                keys = list(rows[0].keys())
+                placeholders = ",".join("?" for _ in keys)
+                sql = f"INSERT OR REPLACE INTO files ({','.join(keys)}) VALUES ({placeholders})"
+                vals = [[r.get(k, "") for k in keys] for r in rows]
+                cursor.executemany(sql, vals)
+            
+            # Import consoles.tsv
+            with open(consoles_tsv, "r", encoding="utf-8") as f:
+                reader = csv.DictReader(f, delimiter="\t")
+                rows = list(reader)
+            if rows:
+                keys = list(rows[0].keys())
+                placeholders = ",".join("?" for _ in keys)
+                sql = f"INSERT OR REPLACE INTO consoles ({','.join(keys)}) VALUES ({placeholders})"
+                vals = [[r.get(k, "") for k in keys] for r in rows]
+                cursor.executemany(sql, vals)
+            
+            # Import panels.tsv
+            with open(panels_tsv, "r", encoding="utf-8") as f:
+                reader = csv.DictReader(f, delimiter="\t")
+                rows = list(reader)
+            if rows:
+                keys = list(rows[0].keys())
+                placeholders = ",".join("?" for _ in keys)
+                sql = f"INSERT OR REPLACE INTO panels ({','.join(keys)}) VALUES ({placeholders})"
+                vals = [[r.get(k, "") for k in keys] for r in rows]
+                cursor.executemany(sql, vals)
+            
+            # Import SHA256SUMS
+            sha_rows = []
+            with open(sha256sums, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    parts = line.split(None, 1)
+                    if len(parts) == 2:
+                        sha_rows.append(parts)
+            if sha_rows:
+                cursor.executemany(
+                    "INSERT OR REPLACE INTO sha256sums (sha256, path) VALUES (?, ?)",
+                    sha_rows
+                )
+            
+            # Update sync state
+            cursor.execute(
+                "INSERT OR REPLACE INTO sync_state (id, commit_hash, synced_at, vault_path) VALUES (1, ?, datetime('now'), ?)",
+                (commit_hash, vault_path)
+            )
+            
+            # Commit transaction
+            self.conn.commit()
+            
+        except Exception as e:
+            # Rollback on any error
+            self.conn.rollback()
+            raise RuntimeError(f"Transactional sync failed: {e}")
+
     def import_index_tsv(self, tsv_path: Path):
         rows = []
         with open(tsv_path, "r", encoding="utf-8") as f:

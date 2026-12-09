@@ -77,13 +77,10 @@ def verify_sha256sums(vault_path: Path) -> tuple[list[str], list[str]]:
 
 
 def sync(vault_path: Optional[Path] = None, db: Optional[Database] = None, force: bool = False, verify_checksums: bool = True) -> Path:
-    """Synchronize vault with atomic database updates.
+    """Synchronize vault with transactional database updates.
     
-    On failure, preserves the previous valid database state.
+    Uses SQLite transactions for atomic imports. All changes rollback on failure.
     """
-    import shutil
-    import tempfile
-    
     vault_path = vault_path or DEFAULT_VAULT_PATH
     db = db or Database()
     vault_path = clone_or_update(local=vault_path)
@@ -98,40 +95,19 @@ def sync(vault_path: Optional[Path] = None, db: Optional[Database] = None, force
         if bad:
             raise RuntimeError(f"Vault checksum verification failed for {len(bad)} file(s): {', '.join(bad[:5])}")
 
-    # Atomic database update: backup old state, restore on failure
-    db_path = db.db_path if hasattr(db, 'db_path') else None
-    backup_path = None
-    
+    # Perform transactional database update
     try:
-        # Create backup if database exists
-        if db_path and db_path.exists():
-            backup_fd, backup_path = tempfile.mkstemp(suffix='.db.backup')
-            os.close(backup_fd)
-            shutil.copy2(db_path, backup_path)
-        
-        # Perform database update
-        db.clear_all()
-        db.import_index_tsv(vault_path / "index.tsv")
-        db.import_consoles_tsv(vault_path / "consoles.tsv")
-        db.import_panels_tsv(vault_path / "panels.tsv")
-        db.import_sha256sums(vault_path / "SHA256SUMS")
-        db.set_sync_state(commit, str(vault_path))
-        
+        # All imports happen within a single transaction
+        db.sync_transactional(
+            vault_path / "index.tsv",
+            vault_path / "consoles.tsv",
+            vault_path / "panels.tsv",
+            vault_path / "SHA256SUMS",
+            commit,
+            str(vault_path)
+        )
     except Exception as e:
-        # Restore backup on failure
-        if backup_path and db_path:
-            try:
-                shutil.copy2(backup_path, db_path)
-            except Exception:
-                pass  # Best effort restore
         raise RuntimeError(f"Database sync failed: {e}")
-    finally:
-        # Clean up backup
-        if backup_path and os.path.exists(backup_path):
-            try:
-                os.unlink(backup_path)
-            except Exception:
-                pass
     
     return vault_path
 

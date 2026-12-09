@@ -22,7 +22,9 @@ from .vault import sync as vault_sync
 
 # Security limits
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
-ALLOWED_EXTENSIONS = {".dtb", ".dts", ".dtbo"}
+# DTS compilation disabled on public API for security (requires filesystem isolation)
+ALLOWED_EXTENSIONS = {".dtb", ".dtbo"}
+ALLOWED_EXTENSIONS_WITH_DTS = {".dtb", ".dts", ".dtbo"}  # For CLI with proper isolation
 
 app = FastAPI(title="DTB Doctor", version="0.1.0")
 
@@ -119,15 +121,26 @@ document.getElementById('syncBtn').onclick=async()=>{document.getElementById('vr
 
 @app.post("/api/identify")
 async def api_identify(file: UploadFile = File(...)):
-    # Validate file extension
+    # Validate file extension (DTS disabled on public API)
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
+        if suffix == ".dts":
+            raise HTTPException(status_code=400, detail="DTS compilation disabled on public API. Use CLI for DTS files.")
         raise HTTPException(status_code=400, detail=f"Invalid file type. Allowed: {', '.join(ALLOWED_EXTENSIONS)}")
     
-    # Read with size limit
-    content = await file.read()
-    if len(content) > MAX_FILE_SIZE:
-        raise HTTPException(status_code=413, detail=f"File too large. Maximum size: {MAX_FILE_SIZE // (1024*1024)} MB")
+    # Stream read with size limit - don't buffer entire file
+    content = b""
+    chunk_size = 1024 * 1024  # 1MB chunks
+    while True:
+        chunk = await file.read(chunk_size)
+        if not chunk:
+            break
+        content += chunk
+        if len(content) > MAX_FILE_SIZE:
+            raise HTTPException(status_code=413, detail=f"File too large. Maximum size: {MAX_FILE_SIZE // (1024*1024)} MB")
+    
+    if not content:
+        raise HTTPException(status_code=400, detail="Empty file")
     
     db = _db()
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
@@ -143,24 +156,40 @@ async def api_identify(file: UploadFile = File(...)):
 
 @app.post("/api/compare")
 async def api_compare(file_a: UploadFile = File(...), file_b: UploadFile = File(...)):
-    # Validate and read files with size limits
-    files_data = []
-    for i, file in enumerate([file_a, file_b], 1):
+    # Validate and stream read files with size limits
+    async def read_file_with_limit(file: UploadFile, file_num: int) -> tuple[bytes, str]:
         suffix = Path(file.filename or "").suffix.lower()
         if suffix not in ALLOWED_EXTENSIONS:
-            raise HTTPException(status_code=400, detail=f"File {i}: Invalid file type. Allowed: {', '.join(ALLOWED_EXTENSIONS)}")
+            if suffix == ".dts":
+                raise HTTPException(status_code=400, detail=f"File {file_num}: DTS compilation disabled on public API")
+            raise HTTPException(status_code=400, detail=f"File {file_num}: Invalid file type. Allowed: {', '.join(ALLOWED_EXTENSIONS)}")
         
-        content = await file.read()
-        if len(content) > MAX_FILE_SIZE:
-            raise HTTPException(status_code=413, detail=f"File {i} too large. Maximum size: {MAX_FILE_SIZE // (1024*1024)} MB")
+        content = b""
+        chunk_size = 1024 * 1024
+        while True:
+            chunk = await file.read(chunk_size)
+            if not chunk:
+                break
+            content += chunk
+            if len(content) > MAX_FILE_SIZE:
+                raise HTTPException(status_code=413, detail=f"File {file_num} too large. Maximum: {MAX_FILE_SIZE // (1024*1024)} MB")
         
-        files_data.append((content, suffix))
+        if not content:
+            raise HTTPException(status_code=400, detail=f"File {file_num}: Empty file")
+        
+        return content, suffix
     
-    with tempfile.NamedTemporaryFile(suffix=files_data[0][1], delete=False) as tmp_a:
-        tmp_a.write(files_data[0][0])
+    try:
+        content_a, suffix_a = await read_file_with_limit(file_a, 1)
+        content_b, suffix_b = await read_file_with_limit(file_b, 2)
+    except HTTPException:
+        raise
+    
+    with tempfile.NamedTemporaryFile(suffix=suffix_a, delete=False) as tmp_a:
+        tmp_a.write(content_a)
         path_a = Path(tmp_a.name)
-    with tempfile.NamedTemporaryFile(suffix=files_data[1][1], delete=False) as tmp_b:
-        tmp_b.write(files_data[1][0])
+    with tempfile.NamedTemporaryFile(suffix=suffix_b, delete=False) as tmp_b:
+        tmp_b.write(content_b)
         path_b = Path(tmp_b.name)
     try:
         result = compare_dtb_files(str(path_a), str(path_b))

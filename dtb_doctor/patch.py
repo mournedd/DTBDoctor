@@ -23,9 +23,10 @@ def generate_dts_diff(original_dts: str, patched_dts: str, label_a: str = "a", l
 
 
 def validate_compiled_dtb(original_path: Path, patched_dtb_bytes: bytes, expected_changes: Optional[list[dict]] = None) -> dict[str, Any]:
-    """Validate a patched DTB by decompiling and semantically comparing.
+    """Validate a patched DTB with fail-closed semantics.
     
-    If expected_changes is provided, verifies that only those specific properties changed.
+    Compares raw property bytes, rejects unexpected node/memory changes,
+    and verifies all validation stages. Fails closed on any uncertainty.
     """
     result = {
         "compile_ok": True,
@@ -35,6 +36,9 @@ def validate_compiled_dtb(original_path: Path, patched_dtb_bytes: bytes, expecte
         "sha256_patched": "",
         "differences_summary": {},
         "changed_properties": [],
+        "memory_reservations_changed": False,
+        "nodes_added": 0,
+        "nodes_removed": 0,
         "warnings": [],
         "errors": [],
     }
@@ -61,14 +65,28 @@ def validate_compiled_dtb(original_path: Path, patched_dtb_bytes: bytes, expecte
         diff = compare_fdt(original_dtb, round_fdt)
         result["differences_summary"] = diff.subsystem_summary
         result["changed_properties"] = [
-            {"path": p.node_path, "prop": p.prop_name, "diff_type": p.diff_type}
+            {"path": p.node_path, "prop": p.prop_name, "diff_type": p.diff_type,
+             "old_raw": p.old_val, "new_raw": p.new_val}
             for p in diff.changed_properties
         ]
+        result["nodes_added"] = len(diff.added_nodes)
+        result["nodes_removed"] = len(diff.removed_nodes)
         
-        if not diff.changed_properties and not diff.added_nodes and not diff.removed_nodes:
-            result["warnings"].append("No differences detected after patch application; verify recipe selected changes.")
+        # Check memory reservations
+        if set(original_dtb.mem_reserve_map) != set(round_fdt.mem_reserve_map):
+            result["memory_reservations_changed"] = True
+            result["semantic_check_ok"] = False
+            result["errors"].append("Memory reservations changed - not allowed in patches")
         
-        # Verify only expected changes were made
+        # Check for unexpected node additions/removals
+        if diff.added_nodes:
+            result["semantic_check_ok"] = False
+            result["errors"].append(f"Unexpected nodes added: {len(diff.added_nodes)}")
+        if diff.removed_nodes:
+            result["semantic_check_ok"] = False
+            result["errors"].append(f"Unexpected nodes removed: {len(diff.removed_nodes)}")
+        
+        # Verify only expected changes were made (fail closed)
         if expected_changes:
             expected_set = {(c.get("node", ""), c.get("property", "")) for c in expected_changes}
             actual_set = {(p.node_path, p.prop_name) for p in diff.changed_properties}
@@ -76,16 +94,22 @@ def validate_compiled_dtb(original_path: Path, patched_dtb_bytes: bytes, expecte
             unexpected = actual_set - expected_set
             if unexpected:
                 result["semantic_check_ok"] = False
-                result["errors"].append(f"Unexpected property changes: {unexpected}")
+                result["errors"].append(f"Unexpected property changes: {sorted(unexpected)}")
             
             missing = expected_set - actual_set
             if missing:
                 result["semantic_check_ok"] = False
-                result["errors"].append(f"Expected changes not found: {missing}")
+                result["errors"].append(f"Expected changes not found: {sorted(missing)}")
+        else:
+            # No expected changes provided - any change is suspicious
+            if diff.changed_properties or diff.added_nodes or diff.removed_nodes:
+                result["semantic_check_ok"] = False
+                result["errors"].append("Changes detected but no expected changes provided for validation")
                 
     except Exception as e:
         result["decompile_ok"] = False
-        result["warnings"].append(f"Decompile/recompile error: {e}")
+        result["semantic_check_ok"] = False
+        result["errors"].append(f"Validation error: {e}")
     finally:
         tmp_path.unlink(missing_ok=True)
         if dts_path is not None:
