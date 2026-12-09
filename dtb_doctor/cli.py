@@ -123,15 +123,29 @@ def _diagnose(args):
 def _report(args):
     from .report import analyse_boot_report
     result = analyse_boot_report(Path(args.archive))
+    if result.get("status") == "error":
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Report analysis failed: {result.get('error')}")
+        raise SystemExit(1)
     if args.json:
         print(json.dumps(result, indent=2))
     else:
         print(f"Boot report: {args.archive}")
         print(f"Files found: {result.get('files_found', [])}")
+        print(f"Logs analysed: {result.get('files_analysed', [])}")
         for f in result.get("findings", []):
-            print(f"\n[{f['severity'].upper()}] {f['source']} | {f['category']}")
+            context = " (previous log)" if f.get("previous_boot") else ""
+            print(f"\n[{f['severity'].upper()}] {f.get('file', f['source'])}:{f.get('line_number', '?')} | {f['category']}{context}")
+            if f.get("occurrences", 1) > 1:
+                print(f"  Repeated {f['occurrences']} times")
             print(f"  {f['line']}")
-        print("\nSuggested diagnostic commands:")
+        if result.get("omitted_findings"):
+            print(f"\nAdditional unique findings omitted by output limit: {result['omitted_findings']}")
+        if not result.get("findings"):
+            print("\nNo matching log faults found; this does not prove that hardware works.")
+        print("\nSuggested diagnostic commands (run on target device):")
         for cmd in result.get("diagnostic_commands", []):
             print(f"  {cmd}")
 

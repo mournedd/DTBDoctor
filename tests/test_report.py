@@ -173,3 +173,48 @@ class TestTarArchiveSecurity:
             assert extracted["test.txt"] == data
         finally:
             tar_path.unlink(missing_ok=True)
+
+
+def test_andr36oid_report_ignores_routine_logs_and_reads_kernel(tmp_path):
+    from dtb_doctor.report import analyse_boot_report
+    path = tmp_path / "report.zip"
+    routine = [
+        "12-05 18:37:45.745  1459  1499 I SystemServerTimingAsync: ssm.onUnlockedUser-0_com.android.server.soundtrigger_middleware.SoundTriggerMiddlewareService$Lifecycle",
+        "12-05 18:37:07.068  1459  1493 I commit_sys_config_file: [display-state,7]",
+        "12-05 18:37:31.195  1459  1493 I chatty  : uid=1000(system) android.display expire 4 lines",
+        "12-05 18:37:09.962  1459  1459 I pm_critical_info: Adding duplicate shared id: 1000 name=org.andr36oid.usbmode",
+        "12-05 18:37:34.209  1832  1832 V FODCircleViewImpl: *** register callback for com.android.systemui.statusbar.phone.StatusBar$5@849bede",
+    ]
+    wifi = "12-05 18:37:31.233   769   769 E android.hardware.wifi@1.0-service: No USB Wi-Fi adapter found, plug one in and turn Wi-Fi on again"
+    audio = "12-05 18:38:25.845   820   820 W AudioFlinger: createTrack_l(): mismatch between requested flags (00000004) and output flags (00000002)"
+    rndis = "12-05 18:40:00.000   100   200 E UsbDeviceManager: Failed to configure RNDIS gadget"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("logcat.txt", "\n".join(routine * 8 + [wifi, audio, rndis, rndis]))
+        z.writestr("kernel.txt", "<3>[   10.0] dwc2 ff400000.usb: probe failed with error -22\n[   11.0] mmc0: new high speed SDHC card\n")
+        z.writestr("logcat-previous-start.txt", rndis)
+    result = analyse_boot_report(path)
+    assert result["status"] == "ok"
+    assert "kernel.txt" in result["files_analysed"]
+    findings = result["findings"]
+    assert len(findings) == 5
+    assert all(f["line"] not in routine for f in findings)
+    assert any(f["file"] == "kernel.txt" and f["severity"] == "error" for f in findings)
+    assert any(f["category"] == "wireless" and f["severity"] == "info" for f in findings)
+    assert any(f["category"] == "audio" and f["severity"] == "warning" for f in findings)
+    assert any(f["line"] == rndis and f["occurrences"] == 2 and not f["previous_boot"] for f in findings)
+    assert any(f["line"] == rndis and f["previous_boot"] for f in findings)
+    assert "ls -l /sys/class/udc" in result["diagnostic_commands"]
+
+
+def test_invalid_report_returns_error(tmp_path):
+    from dtb_doctor.report import analyse_boot_report
+    path = tmp_path / "bad.zip"
+    path.write_bytes(b"not a zip")
+    assert analyse_boot_report(path)["status"] == "error"
+
+
+def test_probe_defer_is_not_a_confirmed_failure():
+    from dtb_doctor.report import analyse_dmesg
+    result = analyse_dmesg("<3>[1.0] dwc2: probe failed with error -517")
+    assert result[0]["severity"] == "info"
+    assert result[0]["finding_type"] == "configuration_observation"

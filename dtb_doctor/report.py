@@ -171,77 +171,158 @@ def extract_archive_safe(archive_path: Path) -> dict[str, bytes]:
     return extracted
 
 
-DMESG_PATTERNS = {
-    "fdt": re.compile(r"OF:.*error|of_platform_populate.*fail|Failed to create device tree node", re.I),
-    "panel": re.compile(r"panel|dsi|lcd.*fail|failed to get.*panel", re.I),
-    "usb": re.compile(r"usb.*error|dwc3.*fail|usb_phy.*fail|vbus", re.I),
-    "audio": re.compile(r"sound|codec|i2s.*error|asoc.*fail|es8156.*fail", re.I),
-    "mmc": re.compile(r"sdhci|mmc.*error|card-detect|sdio.*fail", re.I),
-    "regulator": re.compile(r"regulator.*error|vcc.*fail|supply.*not found", re.I),
-    "thermal": re.compile(r"thermal.*crit|cpu.*overheat|throttle", re.I),
-}
+# Classify subsystem from component names or whole words, never substrings
+# such as "statusbar" matching adb. Wi-Fi adapters are not RNDIS gadgets.
+CATEGORY_PATTERNS = [
+    ("wireless", re.compile(r"\b(?:wi-?fi|wlan\d*|brcmfmac|cfg80211|rtl8\w*|bluetooth)\b|hardware\.wifi", re.I)),
+    ("fdt", re.compile(r"\b(?:OF:|device tree|devicetree|phandle|of_platform)", re.I)),
+    ("usb", re.compile(r"\b(?:usb(?:\d+|mode)?|dwc[23]|rndis|gadget|udc|vbus|configfs|adb|libcomposite)\b|usb[_-](?:phy|gadget)|android\.hardware\.usb", re.I)),
+    ("audio", re.compile(r"\b(?:sound|codec|i2s|asoc|alsa|rk817-sound|es8156|audioflinger|audiopolicy|soundtrigger|audio)\b|audio_hw", re.I)),
+    ("display", re.compile(r"\b(?:panel|dsi|lcd|drm|surfaceflinger|display|hwcomposer|vop|backlight)\b", re.I)),
+    ("storage", re.compile(r"\b(?:mmc\d*|sdhci|sdio|ext4|f2fs|mmcblk\d+|dwmmc)\b", re.I)),
+    ("power", re.compile(r"\b(?:regulator|supply|pmic|charger|battery|vcc)\b", re.I)),
+    ("thermal", re.compile(r"\b(?:thermal|overheat|throttl\w*)\b", re.I)),
+]
+FAILURE = re.compile(r"\b(?:fail(?:ed|ure|ing|s)?|errors?|timed?[\s-]*out|timeout|unable|cannot|can't|invalid|denied|not found|not responding|not supported|missing|mismatch|disconnect(?:ed|ion)|overcurrent|over-current|undervoltage|overheat\w*)\b", re.I)
+CRITICAL = re.compile(r"\b(?:kernel panic|Oops:|BUG:|fatal exception|watchdog bite|thermal shutdown)\b", re.I)
+DEFERRED = re.compile(r"probe deferr|deferred probe|(?:error|err|failed|ret|returned|code|probe)[^;\n]{0,35}\b-517\b|EPROBE_DEFER", re.I)
+LOGCAT_LINE = re.compile(r"^(?:(?:\d{4}-)?\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+\d+\s+\d+\s+|(?:\d+\s+\d+\s+)?)([VDIWEFAS])\s+([^:]+):\s*(.*)$")
+LOGCAT_BRIEF = re.compile(r"^([VDIWEFAS])/([^(:]+)(?:\(\s*\d+\))?\s*:\s*(.*)$")
+KERNEL_LEVEL = re.compile(r"^<([0-7])>")
+MAX_FINDINGS_PER_CATEGORY = 15
+
+
+def _category(message: str) -> str | None:
+    for name, pattern in CATEGORY_PATTERNS:
+        if pattern.search(message):
+            return name
+    return None
+
+
+def _finding(source: str, category: str, line: str, severity: str,
+             number: int, message: str, kind: str) -> dict[str, Any]:
+    return {
+        "source": source, "category": category, "line": line.strip(),
+        "severity": severity, "line_number": number, "message": message,
+        "finding_type": kind,
+        "confidence": "high" if kind == "logged_error" else "medium",
+    }
 
 
 def analyse_dmesg(text: str) -> list[dict[str, Any]]:
     findings = []
-    for category, pattern in DMESG_PATTERNS.items():
-        matches = pattern.findall(text)
-        if matches:
-            # Collect unique lines
-            lines = [line for line in text.splitlines() if pattern.search(line)]
-            for line in lines[:5]:
-                findings.append({
-                    "source": "dmesg",
-                    "category": category,
-                    "line": line.strip(),
-                    "severity": "warning",
-                })
+    for number, line in enumerate(text.splitlines(), 1):
+        message = re.sub(r"^(?:<[0-7]>)?\s*(?:\[\s*\d+(?:\.\d+)?\]\s*)?", "", line).strip()
+        category = _category(message)
+        level = KERNEL_LEVEL.match(line)
+        if CRITICAL.search(message):
+            findings.append(_finding("dmesg", category or "kernel", line, "critical", number, message, "logged_error"))
+        elif DEFERRED.search(message):
+            findings.append(_finding("dmesg", category or "kernel", line, "info", number, message, "configuration_observation"))
+        elif (level and int(level.group(1)) <= 3) or (category and FAILURE.search(message)):
+            findings.append(_finding("dmesg", category or "kernel", line,
+                                     "error" if level and int(level.group(1)) <= 3 else "warning",
+                                     number, message, "logged_error" if level and int(level.group(1)) <= 3 else "suspected_runtime"))
+        elif level and int(level.group(1)) == 4 and category:
+            findings.append(_finding("dmesg", category, line, "warning", number, message, "suspected_runtime"))
     return findings
 
 
 def analyse_logcat(text: str) -> list[dict[str, Any]]:
     findings = []
-    patterns = {
-        "audio": re.compile(r"AudioFlinger|audio_hw|soundtrigger", re.I),
-        "display": re.compile(r"SurfaceFlinger|display|hwcomposer", re.I),
-        "usb": re.compile(r"usb|adb|rndis", re.I),
-    }
-    for category, pattern in patterns.items():
-        lines = [line for line in text.splitlines() if pattern.search(line)]
-        for line in lines[:5]:
-            findings.append({
-                "source": "logcat",
-                "category": category,
-                "line": line.strip(),
-                "severity": "info",
-            })
+    for number, line in enumerate(text.splitlines(), 1):
+        parsed = LOGCAT_LINE.match(line.strip()) or LOGCAT_BRIEF.match(line.strip())
+        if not parsed:
+            continue
+        level, tag, message = parsed.groups()
+        # Routine lifecycle, permission/analytics events and debug output
+        # are not hardware failures.
+        if level not in ("W", "E", "F", "A"):
+            continue
+        category = _category(tag + " " + message)
+        if not category and not CRITICAL.search(message):
+            continue
+        category = category or "android"
+        # A missing external Wi-Fi dongle is a configuration observation,
+        # not a USB gadget fault.
+        if category == "wireless" and re.search(r"\bno USB Wi-Fi adapter found\b", message, re.I):
+            findings.append(_finding("logcat", category, line, "info", number, message, "configuration_observation"))
+            continue
+        if level == "W" and not FAILURE.search(message):
+            continue
+        severity = "critical" if level in ("F", "A") or CRITICAL.search(message) else "error" if level == "E" else "warning"
+        findings.append(_finding("logcat", category, line, severity, number, message,
+                                 "logged_error" if severity in ("critical", "error") else "suspected_runtime"))
     return findings
 
 
 def analyse_boot_report(archive_path: Path) -> dict[str, Any]:
     try:
         files = extract_archive_safe(archive_path)
-    except UnsafeArchiveError as e:
-        return {"status": "error", "error": str(e)}
+    except (UnsafeArchiveError, OSError, zipfile.BadZipFile, tarfile.TarError, RuntimeError) as exc:
+        return {"status": "error", "error": str(exc)}
 
-    all_findings: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = []
+    analysed = []
     for name, data in files.items():
-        text = data.decode("utf-8", errors="replace")
         lower = name.lower()
-        if "dmesg" in lower:
-            all_findings.extend(analyse_dmesg(text))
+        if "dmesg" in lower or lower in ("kernel.txt", "kernel.log", "kmsg", "kmsg.txt", "last_kmsg"):
+            parser = analyse_dmesg
         elif "logcat" in lower:
-            all_findings.extend(analyse_logcat(text))
+            parser = analyse_logcat
+        else:
+            continue
+        analysed.append(name)
+        for finding in parser(data.decode("utf-8", errors="replace")):
+            finding["file"] = name
+            finding["previous_boot"] = any(word in lower for word in ("previous", "last_kmsg", "old"))
+            candidates.append(finding)
 
+    # Deduplicate repeated messages while keeping different boot contexts
+    # separate. Sort errors first, then cap noisy categories.
+    unique: dict[tuple, dict[str, Any]] = {}
+    for f in candidates:
+        key = (f["category"], f["severity"], f["message"], f["previous_boot"])
+        if key in unique:
+            unique[key]["occurrences"] += 1
+        else:
+            f["occurrences"] = 1
+            unique[key] = f
+    order = {"critical": 0, "error": 1, "warning": 2, "info": 3}
+    counts: dict[str, int] = {}
+    findings = []
+    for f in sorted(unique.values(), key=lambda x: (order[x["severity"]], x["previous_boot"])):
+        category = f["category"]
+        if counts.get(category, 0) >= MAX_FINDINGS_PER_CATEGORY:
+            continue
+        counts[category] = counts.get(category, 0) + 1
+        findings.append(f)
+
+    commands = ["cat /proc/device-tree/model", "dmesg | grep -iE 'error|fail|warn|defer'"]
+    categories = {f["category"] for f in findings}
+    if "usb" in categories:
+        commands.extend([
+            "ls -l /sys/class/udc",
+            "getprop sys.usb.config",
+            "getprop sys.usb.state",
+            "ls -l /config/usb_gadget /sys/kernel/config/usb_gadget 2>/dev/null",
+            "ip link show",
+            "dmesg | grep -iE 'dwc[23]|udc|gadget|rndis|usb|vbus'",
+        ])
+    if "audio" in categories:
+        commands.extend(["cat /proc/asound/cards", "dumpsys audio", "dmesg | grep -iE 'asoc|codec|i2s|audio'"])
+    if "display" in categories:
+        commands.append("dmesg | grep -iE 'drm|dsi|panel|vop|backlight'")
+    if "storage" in categories:
+        commands.append("dmesg | grep -iE 'mmc|sdhci|ext4|f2fs'")
     return {
         "status": "ok",
         "files_found": list(files.keys()),
-        "findings": all_findings,
-        "diagnostic_commands": [
-            "dmesg | grep -iE 'error|fail|warn'",
-            "cat /sys/kernel/debug/gpio",
-            "ls /proc/device-tree/",
-            "cat /proc/device-tree/model",
-            "find /proc/device-tree -type f | xargs grep -l compatible",
-        ],
+        "files_analysed": analysed,
+        "findings": findings,
+        "omitted_findings": len(unique) - len(findings),
+        "diagnostic_commands": commands,
+        "limitations": ["Log findings are observations, not proof of a DTB root cause.",
+                        "Only recognised kernel and Android log formats are analysed.",
+                        "No findings does not establish that hardware is working."],
     }
