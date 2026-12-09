@@ -283,3 +283,15 @@ class TestBinaryProperties:
         assert isinstance(data_changes[0].new_val, str)
     
 
+
+
+def test_boolean_property_json_safe(tmp_path):
+    import json
+    a = tmp_path / "a.dts"
+    b = tmp_path / "b.dts"
+    a.write_text('/dts-v1/;\n/ { test-boolean; };\n')
+    b.write_text('/dts-v1/;\n/ { };\n')
+    result = compare_fdt(FDT.parse(DTC.compile(a)), FDT.parse(DTC.compile(b)))
+    change = next(p for p in result.changed_properties if p.prop_name == "test-boolean")
+    assert change.old_val == "" and change.new_val is None
+    assert json.loads(json.dumps(change.old_val)) == ""

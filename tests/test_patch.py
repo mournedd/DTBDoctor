@@ -143,7 +143,7 @@ class TestPatchValidation:
                 patched_dtb = DTC.compile(patched_dts_path)
                 
                 # Validate with expected changes
-                expected = [{"node": "/node_a", "property": "status"}]
+                expected = [{"node": "/node_a", "property": "status", "value": '"reserved"'}]
                 result = validate_compiled_dtb(orig_path, patched_dtb, expected)
                 
                 assert result["semantic_check_ok"] is True
@@ -176,7 +176,7 @@ class TestPatchValidation:
                 patched_dtb = DTC.compile(patched_dts_path)
                 
                 # Validate expecting only node_a to change
-                expected = [{"node": "/node_a", "property": "status"}]
+                expected = [{"node": "/node_a", "property": "status", "value": '"reserved"'}]
                 result = validate_compiled_dtb(orig_path, patched_dtb, expected)
                 
                 assert result["semantic_check_ok"] is False
@@ -259,9 +259,9 @@ class TestBuildPatch:
                 expected = [{"node": "/node_a", "property": "status", "value": '"wrong_value"'}]
                 result = validate_compiled_dtb(orig_path, patched_dtb, expected)
                 
-                # Should still pass semantic check since we're checking node/property, not value
-                # But the validation should work
                 assert result["compile_ok"] is True
+                assert result["semantic_check_ok"] is False
+                assert any("Incorrect requested value" in err for err in result["errors"])
             finally:
                 patched_dts_path.unlink(missing_ok=True)
         finally:

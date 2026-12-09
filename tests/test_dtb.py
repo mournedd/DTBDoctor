@@ -259,3 +259,12 @@ class TestDTC:
             assert len(result) > 0
         finally:
             dts_path.unlink(missing_ok=True)
+
+
+def test_soc_and_pmic_feature_extraction(tmp_path):
+    from dtb_doctor.features import extract_features
+    source = tmp_path / "features.dts"
+    source.write_text('/dts-v1/;\n/ { compatible = "rockchip,rk3326-r36s-linux", "rockchip,rk3326"; pmic { compatible = "rockchip,rk817"; codec { compatible = "rockchip,rk817-codec"; }; }; };\n')
+    features = extract_features(FDT.parse(DTC.compile(source)))
+    assert features["soc"] == "rk3326"
+    assert features["pmic"] == "rk817"

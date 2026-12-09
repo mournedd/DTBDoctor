@@ -50,7 +50,7 @@ def _prop_value_repr(prop: Optional[FDTProperty], compare_raw: bool = False) -> 
     
     val = prop.value
     if not val:
-        return b''
+        return ""
     
     # For comparison, always use raw bytes as hex
     # This prevents misinterpreting binary data as strings or numbers
@@ -106,7 +106,7 @@ def _is_phandle_property(prop_name: str) -> bool:
     if prop_name in ("interrupt-parent", "sound-dai"):
         return True
     # GPIO properties have specific cell counts - handle separately
-    if prop_name in ("gpios", "gpio"):
+    if prop_name in ("gpios", "gpio") or prop_name.endswith(("-gpios", "-gpio")):
         return True
     return False
 
@@ -153,7 +153,7 @@ def _normalize_phandle_value(prop: FDTProperty, phandle_map: dict[int, FDTNode],
     # Normalize phandle references based on property type
     normalized = []
     
-    if prop.name in ("gpios", "gpio"):
+    if prop.name in ("gpios", "gpio") or prop.name.endswith(("-gpios", "-gpio")):
         # GPIO properties: <&phandle pin [flags]> - preserve all cells
         # Get cell count from referenced controller
         i = 0
@@ -165,7 +165,9 @@ def _normalize_phandle_value(prop: FDTProperty, phandle_map: dict[int, FDTNode],
             if node:
                 # This is a phandle reference
                 # Get cell count from the controller
-                gpio_cells = _get_gpio_cells(fdt, phandle_val) if fdt else 2
+                gpio_cells = node.get_u32("#gpio-cells")
+                if gpio_cells is None or gpio_cells > len(u32s) - i - 1:
+                    return _prop_value_repr(prop, compare_raw=True)
                 # Preserve phandle as normalized path + all argument cells
                 normalized.append(f"<phandle:{node.path()}>")
                 # Add the argument cells (pin number, flags, etc.)
@@ -179,18 +181,24 @@ def _normalize_phandle_value(prop: FDTProperty, phandle_map: dict[int, FDTNode],
                 i += 1
         return normalized
     
-    # For other phandle properties, normalize phandle IDs to paths
-    for u32 in u32s:
-        node = phandle_map.get(u32)
-        
-        if node:
-            # This is a phandle reference - normalize to path
+    # A single reference has no argument cells. Sound DAI specifiers
+    # have a provider-defined argument count; preserve those arguments.
+    if prop.name == "sound-dai":
+        i = 0
+        while i < len(u32s):
+            node = phandle_map.get(u32s[i])
+            if node is None:
+                return _prop_value_repr(prop, compare_raw=True)
+            cells = node.get_u32("#sound-dai-cells")
+            if cells is None or cells > len(u32s) - i - 1:
+                return _prop_value_repr(prop, compare_raw=True)
             normalized.append(f"<phandle:{node.path()}>")
-        else:
-            # Not a phandle reference - keep as numeric value
-            normalized.append(u32)
-    
-    return normalized
+            normalized.extend(u32s[i + 1:i + 1 + cells])
+            i += 1 + cells
+        return normalized
+    if len(u32s) == 1 and u32s[0] in phandle_map:
+        return [f"<phandle:{phandle_map[u32s[0]].path()}>"]
+    return _prop_value_repr(prop, compare_raw=True)
 
 
 def compare_fdt(a: FDT, b: FDT) -> ComparisonResult:

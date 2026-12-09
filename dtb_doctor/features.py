@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Any, Optional
 
 from .dtb import FDT, FDTNode
@@ -66,12 +67,11 @@ def extract_features(fdt: FDT) -> dict[str, Any]:
     feats["node_count"] = len(fdt.get_all_nodes())
 
     # SoC from root compatible or chosen cpu
-    for c in fdt.compatible_list():
-        if c.startswith("rockchip,"):
-            parts = c.split(",")
-            if len(parts) >= 2 and parts[1].startswith("rk"):
-                feats["soc"] = parts[1]
-                break
+    for c in reversed(fdt.compatible_list()):
+        match = re.fullmatch(r"rockchip,(rk\d+[a-z]*|px\d+)", c)
+        if match:
+            feats["soc"] = match.group(1)
+            break
 
     # Panels
     panels = fdt.get_panels()
@@ -97,7 +97,7 @@ def extract_features(fdt: FDT) -> dict[str, Any]:
         comps = node.get_strings("compatible")
         if comps:
             for c in comps:
-                if c.startswith("rockchip,rk") and ("817" in c or "809" in c or "805" in c):
+                if re.fullmatch(r"rockchip,rk(?:805|806|808|809|816|817|818)", c):
                     feats["pmic"] = c.split(",")[-1]
                     break
 

@@ -103,9 +103,9 @@ class TestFileSHA256:
 class TestTransactionalSync:
     """Test transactional database synchronization."""
     
-    def test_transactional_import_rollback_on_failure(self):
+    def test_transactional_import_rollback_on_failure(self, tmp_path):
         """Failed transactional import should preserve previous records."""
-        db = Database()
+        db = Database(db_path=tmp_path / "test.sqlite3")
         
         # First, add some test data
         db.conn.execute("INSERT OR REPLACE INTO consoles (folder, aliases) VALUES ('test_console', 'test')")
@@ -134,13 +134,14 @@ class TestTransactionalSync:
         cursor = db.conn.execute("SELECT COUNT(*) FROM consoles WHERE folder = 'test_console'")
         count_after = cursor.fetchone()[0]
         assert count_after == count_before, "Transaction did not rollback properly"
+        db.close()
     
-    def test_successful_transactional_import(self):
+    def test_successful_transactional_import(self, tmp_path):
         """Successful transactional import should commit all changes."""
         import tempfile
         import csv
         
-        db = Database()
+        db = Database(db_path=tmp_path / "test.sqlite3")
         
         # Create temporary TSV files
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -185,3 +186,4 @@ class TestTransactionalSync:
             cursor = db.conn.execute("SELECT COUNT(*) FROM consoles WHERE folder = 'test_console'")
             count = cursor.fetchone()[0]
             assert count > 0, "Transactional import did not commit data"
+        db.close()
