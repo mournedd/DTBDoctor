@@ -9,7 +9,7 @@ description = "Intelligent Device Tree Diagnostics for retro handhelds and embed
 readme = "README.md"
 license = {text = "MIT"}
 authors = [
-    {name = "mournedd", email = ""}
+    {name = "mournedd"}
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
