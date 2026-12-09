@@ -35,7 +35,9 @@ def _sha256_file(path: Path) -> str:
 
 
 def _tokens(value):
-    return set(str(value or "").split())
+    # Vault TSVs can encode DT string lists with literal backslash-zero,
+    # whereas parsed DTBs use NUL-separated strings.
+    return set(str(value or "").replace("\\0", " ").replace("\x00", " ").split())
 
 
 def _score_candidate(feats: dict, row: dict) -> tuple[float, dict, dict]:

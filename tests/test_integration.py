@@ -212,3 +212,20 @@ def test_real_panel_fingerprint_matches_index(vault_db):
     row = vault_db.get_file("R36S-Panel-4/dArkOSen/rk3326-r36s-linux.dtb")
     assert features["panel_init"] == row["panel_init"] == "len773:a6cce3ac8d2f"
     assert all(r.score <= 0.35 for r in result if "panel_init" in r.conflicting)
+
+
+@pytest.mark.parametrize("separator", ["\\0", "\x00", " "])
+def test_identify_compatible_list_separators(separator):
+    from dtb_doctor.identify import _score_candidate
+    features = {"soc": "rk3326", "panel_compatible": "elida,kd35t133 simple-panel-dsi",
+                "compatible": "rockchip,rk3326-r36s-linux rockchip,rk3326",
+                "panel_init": "len773:a6cce3ac8d2f"}
+    row = {"soc": "rk3326",
+           "panel_compatible": separator.join(["elida,kd35t133", "simple-panel-dsi"]),
+           "root_compatible": separator.join(["rockchip,rk3326-r36s-linux", "rockchip,rk3326"]),
+           "panel_init": features["panel_init"]}
+    score, matching, conflicts = _score_candidate(features, row)
+    assert not conflicts
+    assert matching["panel_compatible"] == "elida,kd35t133"
+    assert matching["compatible"] == "rockchip,rk3326-r36s-linux"
+    assert score == 0.70
