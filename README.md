@@ -8,7 +8,7 @@ Intelligent Device Tree Diagnostics for retro gaming handhelds and embedded
 Linux devices.
 
 DTB Doctor parses, identifies, compares, diagnoses and patches device tree
-binaries (`.dtb`, `.dts`, `.dtbo`) against the
+binaries (`.dtb`, `.dtbo`) against the
 [OpenDTBVault](https://github.com/andr36oid/opendtbvault) hardware reference
 database — offline and without AI dependencies.
 
@@ -32,46 +32,23 @@ controls, power and storage problems. Every finding includes severity,
 confidence, affected node/property, explanation, suggested diagnostic
 procedure and associated risk.
 - **Boot Report Analysis** — Securely process diagnostic archives containing
-`dmesg`, `logcat`, kernel dumps and runtime state. Correlates logs with
-device tree properties and hardware references.
-- **Safe Patch Generation** — Compile, decompile and semantically verify
+`dmesg`, `logcat`, kernel dumps and runtime state. Classifies logged errors, Android configuration observations and policy audits.
+Runtime evidence is not automatically correlated with a DTB.
+- **Experimental Patch Generation** — Compile, decompile and semantically verify
 targeted fixes before export. Produces human-readable diffs, compiled
 replacement DTBs, rollback copies and minimal hotfix ZIP archives.
 - **Web Interface** — Lightweight HTML/CSS/JS frontend with dark and light
 mode. No Electron or heavy JavaScript frameworks.
 - **CLI** — Full command-line interface for scripting and CI integration with
-JSON and Markdown reports.
+JSON output on analysis commands.
 
 ---
 
-## Screenshot
+## Web interface
 
-The web interface is a single-page application served by the FastAPI backend:
-
-```
-┌─────────────────────────────────────────┐
-│  DTB Doctor                             │
-│  Identify · Compare · Diagnose · Vault  │
-├─────────────────────────────────────────┤
-│  [Choose File] [Identify]               │
-│  {"results": [{"console": "R36S-Panel-4", │
-│    "exact": true, "score": 1.0}]}        │
-│                                         │
-│  [Choose File A] [Choose File B]        │
-│  [Compare]                              │
-│  {"changed_properties": 22,              │
-│   "subsystem_summary": {"display": ...}}│
-│                                         │
-│  [Choose File] [symptom ▼] [Diagnose]   │
-│  {"findings": [{"severity": "warning",   │
-│    "category": "display"}]}              │
-└─────────────────────────────────────────┘
-```
-
-Serve it locally with `dtb-doctor serve` and open
-`http://127.0.0.1:8000`.
-
----
+The local browser interface provides expandable identification candidates, comparison summaries,
+separate overlay metadata, diagnostics and downloadable JSON. Start it with
+`dtb-doctor serve` and open `http://127.0.0.1:8000`.
 
 ## Requirements
 
@@ -90,7 +67,7 @@ The application runs entirely offline after the initial vault sync.
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y python3-pip device-tree-compiler git
+sudo apt-get install -y python3-pip python3-venv device-tree-compiler git
 ```
 
 ### Clone and install
@@ -146,10 +123,10 @@ dtb-doctor identify unknown.dtb
 ```
 Found 147 candidate(s) for unknown.dtb:
   [EXACT] R36S-Panel-4 (dArkOSen)
-  [0.90]  G80C-MB-V1.1-Panel-8 (dArkOSen)
+  [0.35]  G80C-MB-V1.1-Panel-8 (dArkOSen) — conflicting panel sequence
 ```
 
-Use `--json` for machine-readable output.
+Use `--json` for machine-readable output, `--limit N` to adjust the shortlist or `--all` for all candidates. Scores are heuristics, not probabilities or compatibility guarantees.
 
 ### 3. Inspect hardware features
 
@@ -186,11 +163,11 @@ dtb-doctor diagnose custom.dtb --reference stock.dtb --symptom display
 dtb-doctor report boot-report.zip
 ```
 
-Supported contents: `dmesg`, `logcat`, kernel config, `/proc/device-tree` dump,
-`uevent` logs. Archives are processed with strict size limits and path-traversal
+Recognised logs: `dmesg`, `kernel.txt`, `logcat` and previous boot logs.
+Use `--symptom usb` for targeted runtime checks and `--verbose` for all unique findings. Archives are processed with strict size limits and path-traversal
 protection.
 
-### 7. Generate a validated patch
+### 7. Validate an experimental patch recipe
 
 Patches are built from a JSON recipe describing targeted property changes:
 
@@ -198,8 +175,9 @@ Patches are built from a JSON recipe describing targeted property changes:
 dtb-doctor patch device.dtb --recipe fix.json --out hotfix.zip
 ```
 
-The tool compiles the patched DTB, decompiles it again, performs a semantic
-comparison against the original and packages the result with a rollback copy.
+By default this only validates the proposed changes. ZIP export requires
+`--force-export` and all validation stages to pass. Generated archives include a rollback copy.
+Validation does not establish hardware safety; do not flash without an independent recovery method.
 
 ### 8. Start the web UI
 
@@ -217,10 +195,10 @@ Open `http://127.0.0.1:8000` in your browser.
 dtb-doctor sync [--force]
   Clone or update OpenDTBVault and rebuild the local SQLite cache.
 
-dtb-doctor identify <file.dtb|file.dts|file.dtbo> [--json]
+dtb-doctor identify <file.dtb|file.dtbo> [--limit N|--all] [--json]
   Rank candidate devices from the reference vault.
 
-dtb-doctor inspect <file.dtb|file.dts|file.dtbo> [--json]
+dtb-doctor inspect <file.dtb|file.dtbo> [--json]
   Extract and print hardware features.
 
 dtb-doctor compare <a.dtb> <b.dtb> [--json]
@@ -229,10 +207,10 @@ dtb-doctor compare <a.dtb> <b.dtb> [--json]
 dtb-doctor diagnose <file.dtb> [--symptom {audio,display,usb,controls,power,storage}] [--reference <ref.dtb>] [--json]
   Run deterministic diagnostic rules.
 
-dtb-doctor report <archive.zip|archive.tar.gz> [--json]
+dtb-doctor report <archive.zip|archive.tar.gz> [--symptom usb] [--verbose] [--json]
   Securely extract and analyse boot diagnostic archives.
 
-dtb-doctor patch <file.dtb> --recipe <fix.json> [--out <hotfix.zip>]
+dtb-doctor patch <file.dtb> --recipe <fix.json> [--out <hotfix.zip>] [--force-export]
   Generate a compiled, validated patch package.
 
 dtb-doctor validate <file.dtb>
@@ -242,7 +220,7 @@ dtb-doctor serve [--host <ip>] [--port <port>]
   Start the FastAPI web server and frontend.
 ```
 
-All commands support `--json` for scripting.
+The analysis commands support `--json` for scripting.
 
 ---
 
@@ -341,8 +319,7 @@ Always verify the board marking printed on the mainboard against the
 - The semantic patch builder applies conservative text-level DTS edits. It
   does not yet parse DTS into a full AST, so complex nested restructurings
   may require manual editing.
-- Boot report analysis correlates dmesg/logcat keywords with DTB properties
-  heuristically. It cannot distinguish a device tree bug from a missing
+- Boot report analysis classifies dmesg/logcat messages heuristically; it does not yet correlate them with individual DTB properties. It cannot distinguish a device tree bug from a missing
   kernel driver or Android HAL failure with certainty.
 - AI integration is optional and not required for any functionality. There are
   no hardcoded AI credentials.
@@ -366,7 +343,7 @@ defensive measures.
 
 DTB Doctor is released under the **MIT License**. See [`LICENSE`](LICENSE).
 
-The embedded reference data originates from
+The separately downloaded reference data originates from
 [OpenDTBVault](https://github.com/andr36oid/opendtbvault) by **andr36oid**
 and upstream contributors. Device trees are predominantly licensed under
 GPL-2.0 or MIT. DTB Doctor clones the vault verbatim and preserves all

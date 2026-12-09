@@ -187,3 +187,47 @@ class TestTransactionalSync:
             count = cursor.fetchone()[0]
             assert count > 0, "Transactional import did not commit data"
         db.close()
+
+
+@pytest.mark.parametrize("content", [None, "", "not a manifest\n", "0"*64+"  ../outside\n"])
+def test_invalid_manifest_fails_closed(tmp_path, content):
+    if content is not None:
+        (tmp_path / "SHA256SUMS").write_text(content)
+    ok, bad = verify_sha256sums(tmp_path)
+    assert not ok and bad
+
+
+def test_sync_checks_even_when_revision_unchanged(tmp_path, monkeypatch):
+    import dtb_doctor.vault as vault
+    from unittest.mock import Mock
+    db = Mock()
+    db.get_sync_state.return_value = {"commit_hash": "same", "vault_path": str(tmp_path)}
+    monkeypatch.setattr(vault, "clone_or_update", lambda **kw: tmp_path)
+    monkeypatch.setattr(vault, "get_git_commit", lambda path: "same")
+    with pytest.raises(RuntimeError, match="checksum verification failed"):
+        vault.sync(vault_path=tmp_path, db=db)
+    db.sync_transactional.assert_not_called()
+
+
+def test_index_must_agree_with_manifest(tmp_path):
+    from dtb_doctor.vault import _verify_index
+    path = tmp_path / "test.dtb"
+    path.write_bytes(b"data")
+    digest = file_sha256(path)
+    (tmp_path / "SHA256SUMS").write_text(f"{digest}  test.dtb\n")
+    index = tmp_path / "index.tsv"
+    index.write_text(f"path\tsha256\ntest.dtb\t{digest}\n")
+    ok, bad = verify_sha256sums(tmp_path)
+    assert not bad
+    _verify_index(tmp_path, ok)
+    index.write_text("path\tsha256\ntest.dtb\t" + "0"*64 + "\n")
+    with pytest.raises(RuntimeError, match="index checksum"):
+        _verify_index(tmp_path, ok)
+
+
+def test_manifest_rejects_symlink(tmp_path):
+    target = tmp_path / "real.dtb"
+    target.write_bytes(b"data")
+    (tmp_path / "link.dtb").symlink_to(target)
+    (tmp_path / "SHA256SUMS").write_text(f"{file_sha256(target)}  link.dtb\n")
+    assert verify_sha256sums(tmp_path) == ([], ["link.dtb"])
