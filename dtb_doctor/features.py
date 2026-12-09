@@ -162,17 +162,16 @@ def extract_features(fdt: FDT) -> dict[str, Any]:
     for node in usb_nodes:
         comps = node.get_strings("compatible")
         if comps:
-            usb_set.update(comps)
+            usb_set.update(c for c in comps if any(token in c.lower()
+                           for token in ("usb", "dwc2", "dwc3", "ehci", "ohci", "xhci")))
     feats["usb_compatibles"] = sorted(usb_set)
 
     # Regulators
     feats["regulator_count"] = len(fdt.get_regulator_nodes())
 
-    # GPIO count (approximation by gpio-key nodes)
-    gpio_keys = fdt.root.find("gpio-keys")
-    if gpio_keys:
-        feats["gpio_count"] = len(gpio_keys[0].children)
-    else:
-        feats["gpio_count"] = 0
+    # Count declared GPIO controllers, not keys (which are GPIO consumers).
+    feats["gpio_count"] = len(fdt.get_gpio_nodes())
+    feats["gpio_key_count"] = sum(len(node.children) for _, node in fdt.root.walk()
+                                  if "gpio-keys" in (node.get_strings("compatible") or []))
 
     return feats

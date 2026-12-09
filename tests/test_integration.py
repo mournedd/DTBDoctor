@@ -165,6 +165,7 @@ def test_panel4_known_good_diagnostics():
     assert all(f.reference_value == "<missing>" for f in findings)
     assert extract_features(tree)["resolution"]
     assert extract_features(tree)["soc"] == "rk3326"
+    assert extract_features(tree)["gpio_count"] > 0
 
 
 def test_reference_values_not_reversed(tmp_path):

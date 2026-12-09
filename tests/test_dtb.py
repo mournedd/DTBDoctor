@@ -287,3 +287,22 @@ def test_reserve_map_must_terminate_before_structure(tmp_path):
     struct.pack_into(">QQ", data, reserve_offset, 1, 1)
     with pytest.raises(DTBFormatError, match="Memory reserve map overrun"):
         FDT.parse(bytes(data))
+
+
+def test_gpio_provider_count_and_usb_compatible_filter(tmp_path):
+    from dtb_doctor.features import extract_features
+    source = tmp_path / "providers.dts"
+    source.write_text('''/dts-v1/;
+/ {
+    bank0 { gpio-controller; #gpio-cells = <2>; };
+    bank1 { gpio-controller; #gpio-cells = <2>; };
+    buttons { compatible = "gpio-keys"; key {}; };
+    usb-grf { compatible = "rockchip,px30-usb2phy-grf", "syscon", "simple-mfd"; };
+    regulator-5v { compatible = "regulator-fixed"; regulator-name = "5v"; };
+};
+''')
+    feats = extract_features(FDT.parse(DTC.compile(source)))
+    assert feats["gpio_count"] == 2
+    assert feats["gpio_key_count"] == 1
+    assert feats["usb_compatibles"] == ["rockchip,px30-usb2phy-grf"]
+    assert feats["regulator_count"] == 1

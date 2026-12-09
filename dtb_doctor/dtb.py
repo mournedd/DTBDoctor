@@ -448,26 +448,16 @@ class FDT:
     def get_regulator_nodes(self) -> list[FDTNode]:
         results = []
         for _path, node in self.root.walk():
-            if "regulator" in node.name:
+            comps = node.get_strings("compatible") or []
+            if ("regulator-name" in node.properties
+                    or any("regulator" in c.lower() for c in comps)):
                 results.append(node)
-            comps = node.get_strings("compatible")
-            if comps:
-                for c in comps:
-                    if "regulator" in c.lower():
-                        results.append(node)
-                        break
         return results
 
     def get_gpio_nodes(self) -> list[FDTNode]:
-        results = []
-        for _path, node in self.root.walk():
-            comps = node.get_strings("compatible")
-            if comps:
-                for c in comps:
-                    if "gpio" in c.lower():
-                        results.append(node)
-                        break
-        return results
+        """Return GPIO providers declared by the gpio-controller binding."""
+        return [node for _, node in self.root.walk()
+                if node.get_prop("gpio-controller") is not None]
 
     def to_dict(self) -> dict[str, Any]:
         def node_dict(n: FDTNode) -> dict[str, Any]:
